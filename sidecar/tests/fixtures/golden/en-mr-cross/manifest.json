@@ -1,0 +1,6 @@
+{
+  "case_id": "en-mr-cross",
+  "language": "en-US",
+  "source_sha256": "6a75fc2e96eac9b7a85f2004d366032174b2654f154d93f146ed0af920434105",
+  "risk_tags": ["english_abbreviation", "quoted_dialogue", "word_boundary"]
+}

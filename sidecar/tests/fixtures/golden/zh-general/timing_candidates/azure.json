@@ -1,0 +1,32 @@
+{
+  "provider": "azure_word_boundary",
+  "scope": "job",
+  "language": "zh-CN",
+  "anchor_count": 19,
+  "audio_duration_ms": 9000,
+  "timings": [
+    {"text": "省", "start_ms": 0, "end_ms": 450},
+    {"text": "委", "start_ms": 500, "end_ms": 950},
+    {"text": "秘", "start_ms": 1000, "end_ms": 1450},
+    {"text": "书", "start_ms": 1500, "end_ms": 1950},
+    {"text": "长", "start_ms": 2000, "end_ms": 2450},
+    {"text": "看", "start_ms": 2500, "end_ms": 2950},
+    {"text": "见", "start_ms": 3000, "end_ms": 3450},
+    {"text": "白", "start_ms": 3500, "end_ms": 3950},
+    {"text": "发", "start_ms": 4000, "end_ms": 4450},
+    {"text": "将", "start_ms": 4500, "end_ms": 4950},
+    {"text": "军", "start_ms": 5000, "end_ms": 5450},
+    {"text": "说", "start_ms": 5500, "end_ms": 5950},
+    {"text": "这", "start_ms": 6000, "end_ms": 6450},
+    {"text": "是", "start_ms": 6500, "end_ms": 6950},
+    {"text": "一", "start_ms": 7000, "end_ms": 7450},
+    {"text": "亿", "start_ms": 7500, "end_ms": 7950},
+    {"text": "三", "start_ms": 8000, "end_ms": 8250},
+    {"text": "千", "start_ms": 8300, "end_ms": 8550},
+    {"text": "万", "start_ms": 8600, "end_ms": 8950}
+  ],
+  "quality": {
+    "fixture": true,
+    "monotonic": true
+  }
+}

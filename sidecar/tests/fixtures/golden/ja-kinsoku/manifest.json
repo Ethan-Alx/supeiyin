@@ -1,0 +1,6 @@
+{
+  "case_id": "ja-kinsoku",
+  "language": "ja-JP",
+  "source_sha256": "3c69834923b64d5c2cc2ad3f99044dd05b81a60773a9b01efb69ed58538b308f",
+  "risk_tags": ["japanese_kinsoku", "katakana_word", "noun_particle"]
+}

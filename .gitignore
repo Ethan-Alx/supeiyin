@@ -1,0 +1,84 @@
+# Local secrets and account data
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+*.db
+*.sqlite
+*.sqlite3
+
+# Python environments and caches
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+.python/
+.pytest_cache/
+.pytest-cache*/
+.pytest-*/
+.pytest-tmp*/
+.tmp-pytest/
+.ruff_cache/
+.uv-cache*/
+.test-cache*/
+sidecar/.venv*/
+sidecar/.python/
+sidecar/.pytest*/
+sidecar/.test-cache*/
+sidecar/.uv-cache*/
+
+# Node, browser, and frontend outputs
+node_modules/
+.npm-cache/
+.playwright-cli/
+test-results/
+playwright-report/
+dist/
+build/
+
+# Rust and Tauri outputs
+.rust/
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/resources/ffmpeg.exe
+src-tauri/resources/resource-manifest.json
+src-tauri/resources/user-manual.txt
+src-tauri/resources/速配音操作手册.txt
+
+# Generated packaging staging
+packaging/sidecar/*.exe
+packaging/sidecar/*.sha256.json
+packaging/build-identity.json
+docs/releases/3.0.0-dev/provenance.json
+docs/releases/3.0.0-dev/sbom.cdx.json
+docs/releases/3.0.0/provenance.json
+docs/releases/3.0.0/sbom.cdx.json
+
+# Runtime artifacts and diagnostics
+reports/
+output/
+.test-tmp/
+tmp-*/
+*.log
+*.pid
+*.part
+*.tmp
+*.mp3
+*.wav
+*.zip
+/supeiyin-ensurepip-probe.txt
+/*.docx
+
+# Local planning workspace
+.work/
+task_plan.md
+findings.md
+progress.md
+
+# Editor and OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

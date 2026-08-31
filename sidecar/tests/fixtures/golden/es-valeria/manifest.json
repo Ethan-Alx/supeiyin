@@ -1,0 +1,6 @@
+{
+  "case_id": "es-valeria",
+  "language": "es-ES",
+  "source_sha256": "b47c23ff8ea469a3ef4fc7087122fc9f68a64af421212f5f9e8565e1ce0d4c03",
+  "risk_tags": ["spanish_inverted_punctuation", "spanish_abbreviation"]
+}

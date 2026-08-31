@@ -1,0 +1,15 @@
+docs/archive/
+reports/
+node_modules/
+src-tauri/target/
+src-tauri/binaries/
+sidecar/.venv*/
+sidecar/.python/
+sidecar/.pytest*/
+.npm-cache/
+.uv-cache*/
+.pytest*/
+dist/
+build/
+test-results/
+*.log

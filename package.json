@@ -1,0 +1,41 @@
+{
+  "name": "supeiyin-desktop",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --config vite.config.ts --host 127.0.0.1",
+    "build": "tsc && vite build --config vite.config.ts",
+    "test:frontend": "node --experimental-strip-types --test tests/frontend/*.test.ts",
+    "test:e2e": "npm run build && playwright test",
+    "preview": "vite preview --config vite.config.ts --host 127.0.0.1",
+    "release:check": "uv run --project sidecar python tools/check_release_consistency.py && npm run release:dependencies && npm run release:sbom && uv run --project sidecar python tools/verify_release_artifacts.py && npm run release:desktop-lifecycle",
+    "release:check:signed": "uv run --project sidecar python tools/check_release_consistency.py --strict && npm run release:sbom && uv run --project sidecar python tools/verify_release_artifacts.py --require-signatures",
+    "release:sbom": "uv run --project sidecar python tools/write_sbom.py",
+    "release:provenance": "uv run --project sidecar python tools/write_release_provenance.py",
+    "release:update-manifest": "uv run --project sidecar python tools/write_tauri_update_manifest.py",
+    "release:desktop-lifecycle": "uv run --project sidecar python tools/verify_desktop_lifecycle.py",
+    "release:runtime-clean": "uv run --project sidecar python tools/verify_clean_runtime_bootstrap.py",
+    "release:dependencies": "uv run --project sidecar python tools/check_dependency_audits.py",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.11.1",
+    "@tauri-apps/plugin-dialog": "^2.7.2",
+    "@tauri-apps/plugin-opener": "^2.5.4",
+    "@tauri-apps/plugin-process": "^2.3.1",
+    "@tauri-apps/plugin-updater": "^2.10.1",
+    "lucide-react": "0.468.0",
+    "react": "19.0.0",
+    "react-dom": "19.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "@tauri-apps/cli": "2.11.4",
+    "@types/react": "19.0.8",
+    "@types/react-dom": "19.0.3",
+    "@vitejs/plugin-react": "4.3.4",
+    "typescript": "5.7.3",
+    "vite": "6.4.3"
+  }
+}

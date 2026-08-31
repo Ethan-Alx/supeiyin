@@ -1,0 +1,30 @@
+{
+  "provider": "azure_word_boundary",
+  "scope": "job",
+  "language": "de-DE",
+  "anchor_count": 17,
+  "audio_duration_ms": 15300,
+  "timings": [
+    {"text": "Frau", "start_ms": 0, "end_ms": 850},
+    {"text": "Dr.", "start_ms": 900, "end_ms": 1750},
+    {"text": "Weber", "start_ms": 1800, "end_ms": 2650},
+    {"text": "sagte", "start_ms": 2700, "end_ms": 3550},
+    {"text": "Die", "start_ms": 3600, "end_ms": 4450},
+    {"text": "Überweisung", "start_ms": 4500, "end_ms": 5350},
+    {"text": "erfolgt", "start_ms": 5400, "end_ms": 6250},
+    {"text": "z.", "start_ms": 6300, "end_ms": 7150},
+    {"text": "B.", "start_ms": 7200, "end_ms": 8050},
+    {"text": "morgen", "start_ms": 8100, "end_ms": 8950},
+    {"text": "Danach", "start_ms": 9000, "end_ms": 9850},
+    {"text": "prüft", "start_ms": 9900, "end_ms": 10750},
+    {"text": "Prof.", "start_ms": 10800, "end_ms": 11650},
+    {"text": "Müller", "start_ms": 11700, "end_ms": 12550},
+    {"text": "die", "start_ms": 12600, "end_ms": 13450},
+    {"text": "Größe", "start_ms": 13500, "end_ms": 14350},
+    {"text": "der Änderung", "start_ms": 14400, "end_ms": 15250}
+  ],
+  "quality": {
+    "fixture": true,
+    "monotonic": true
+  }
+}

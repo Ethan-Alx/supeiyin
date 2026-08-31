@@ -1,0 +1,7 @@
+{
+  "source_coverage": 1.0,
+  "word_split_count": 0,
+  "overlap_count": 0,
+  "flash_count": 0,
+  "forbidden_splits": ["Sr. Rivera", "Dra. Valeria", "¿", "¡"]
+}

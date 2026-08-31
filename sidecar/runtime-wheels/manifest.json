@@ -1,0 +1,20 @@
+{
+  "packages": [
+    {
+      "name": "openai-whisper",
+      "version": "20250625",
+      "filename": "openai_whisper-20250625-py3-none-any.whl",
+      "sha256": "ccd7d4c4cce936197c795cd8b4fc95c4cd5d948171b29b7c8d8eeb323b34235d",
+      "source": "https://pypi.org/project/openai-whisper/20250625/",
+      "source_sha256": "37a91a3921809d9f44748ffc73c0a55c9f366c85a3ef5c2ae0cc09540432eb96"
+    },
+    {
+      "name": "stable-ts",
+      "version": "2.19.1",
+      "filename": "stable_ts-2.19.1-py3-none-any.whl",
+      "sha256": "ed94f67a76d87c1dcc0e9737c47e098acddaaa83a2a428dd0688b88c30979d90",
+      "source": "https://files.pythonhosted.org/packages/94/d9/d326f9dbbb7da6806aa8cfc080342e5f78dc33552f4339bdc8a6251d11a3/stable_ts-2.19.1.tar.gz",
+      "source_sha256": "0ecaf1ed93e029839569618d2da9a57b883ad04db21f0680146e0650caaf4f52"
+    }
+  ]
+}

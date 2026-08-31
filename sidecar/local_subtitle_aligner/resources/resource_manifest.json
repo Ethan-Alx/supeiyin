@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "resources": [
+    {
+      "id": "ffmpeg",
+      "label": "FFmpeg",
+      "version": "release-essentials",
+      "url": "https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip",
+      "mirrors": [],
+      "sha256": "2ce797a0f88d7f067180338fb227f7b1928ea727bd9a4d7a1d022f7c52af71a3",
+      "size_bytes": 109282242,
+      "relative_path": "bin/ffmpeg.exe",
+      "archive_member": "**/bin/ffmpeg.exe",
+      "required": true,
+      "allow_mutable_mirrors": false,
+      "hash_scope": "target",
+      "verification": "sha256",
+      "description": "音频解码工具。首次匹配字幕时会自动下载并解压；没有它就无法稳定读取 mp3/wav。"
+    },
+    {
+      "id": "alignment-runtime",
+      "label": "字幕对齐运行环境",
+      "version": "managed-python",
+      "url": "",
+      "sha256": "",
+      "size_bytes": 0,
+      "relative_path": "python_env/Scripts/python.exe",
+      "required": false,
+      "allow_mutable_mirrors": false,
+      "hash_scope": "runtime_health",
+      "verification": "runtime_health",
+      "description": "字幕对齐需要的独立 Python/AI 环境。轻安装包首次运行会按需安装，普通用户不用手动处理。"
+    },
+    {
+      "id": "whisper-model-balanced",
+      "label": "均衡模型",
+      "version": "base",
+      "url": "",
+      "sha256": "",
+      "size_bytes": 0,
+      "relative_path": "models/base/model.bin",
+      "required": false,
+      "allow_mutable_mirrors": false,
+      "hash_scope": "managed_cache",
+      "verification": "managed_cache",
+      "description": "均衡档字幕模型缓存。首次运行对应档位时由 stable-ts/Whisper 自动下载。"
+    }
+  ]
+}

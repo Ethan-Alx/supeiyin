@@ -1,0 +1,6 @@
+{
+  "case_id": "zh-general",
+  "language": "zh-CN",
+  "source_sha256": "7cf8ba65521de29122d12cf5b6464b0740b67a7698b5b9f4c978971b13aa3c13",
+  "risk_tags": ["cjk_punctuation", "quoted_dialogue", "number_unit"]
+}

@@ -1,0 +1,6 @@
+{
+  "case_id": "de-weber",
+  "language": "de-DE",
+  "source_sha256": "27ed56749174b0d69c75a084f8fddc97f2da5b8faadf3d98e653f6864c39ebf4",
+  "risk_tags": ["german_abbreviation", "german_quotes", "umlauts", "eszett"]
+}

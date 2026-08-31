@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "en-repeated-paragraph-context",
+      "field_signature": "repeated English paragraph selected at the wrong occurrence",
+      "language": "en-US",
+      "source": "Opening context alpha. The package was placed beside the lamp. Middle unique bridge. The package was placed beside the lamp. Closing context omega.",
+      "timing_text": "Middle unique bridge. The package was placed beside the lamp. Closing context omega."
+    },
+    {
+      "case_id": "en-continuous-unmatched-977",
+      "field_signature": "continuous unmatched source run of 977 characters",
+      "language": "en-US",
+      "left_token": "alpha ",
+      "left_repetitions": 500,
+      "missing_token": "x",
+      "missing_repetitions": 977,
+      "right_token": " omega",
+      "right_repetitions": 500,
+      "maximum_unmatched_run": 256
+    },
+    {
+      "case_id": "ja-oversized-anchor-160",
+      "field_signature": "one timing anchor contains 160 canonical characters",
+      "language": "ja-JP",
+      "source_token": "あ",
+      "source_repetitions": 160,
+      "audio_duration_ms": 60000
+    },
+    {
+      "case_id": "ja-dangling-opening-quote",
+      "field_signature": "subtitle validation failed: dangling punctuation or quote",
+      "language": "ja-JP",
+      "source": "彼は静かに言った。「これは長い説明ですが、最後まで一緒に確認してください。」そして資料を机の上に置いた。"
+    },
+    {
+      "case_id": "de-compound-abbreviation-boundaries",
+      "field_signature": "German abbreviation or compound word split at a cue boundary",
+      "language": "de-DE",
+      "source": "Frau Dr. Weber prüfte z. B. die Kraftfahrzeughaftpflichtversicherung, bevor Prof. Müller die Überweisungsbestätigung unterschrieb.",
+      "protected_phrases": [
+        "Dr. Weber",
+        "z. B.",
+        "Prof. Müller",
+        "Kraftfahrzeughaftpflichtversicherung",
+        "Überweisungsbestätigung"
+      ]
+    }
+  ]
+}

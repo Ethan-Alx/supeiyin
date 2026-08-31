@@ -1,0 +1,22 @@
+{
+  "provider": "azure_word_boundary",
+  "scope": "job",
+  "language": "es-ES",
+  "anchor_count": 9,
+  "audio_duration_ms": 8100,
+  "timings": [
+    {"text": "Sr.", "start_ms": 0, "end_ms": 850},
+    {"text": "Rivera", "start_ms": 900, "end_ms": 1750},
+    {"text": "vio", "start_ms": 1800, "end_ms": 2650},
+    {"text": "a", "start_ms": 2700, "end_ms": 3550},
+    {"text": "la", "start_ms": 3600, "end_ms": 4450},
+    {"text": "Dra.", "start_ms": 4500, "end_ms": 5350},
+    {"text": "Valeria", "start_ms": 5400, "end_ms": 6250},
+    {"text": "Sí", "start_ms": 6300, "end_ms": 7150},
+    {"text": "señor", "start_ms": 7200, "end_ms": 8050}
+  ],
+  "quality": {
+    "fixture": true,
+    "monotonic": true
+  }
+}

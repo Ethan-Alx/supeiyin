@@ -1,0 +1,68 @@
+{
+  "reviewed_at": "2026-08-30",
+  "rust": [
+    {
+      "ids": [
+        "RUSTSEC-2024-0411",
+        "RUSTSEC-2024-0412",
+        "RUSTSEC-2024-0413",
+        "RUSTSEC-2024-0414",
+        "RUSTSEC-2024-0415",
+        "RUSTSEC-2024-0416",
+        "RUSTSEC-2024-0417",
+        "RUSTSEC-2024-0418",
+        "RUSTSEC-2024-0419",
+        "RUSTSEC-2024-0420",
+        "RUSTSEC-2024-0429"
+      ],
+      "packages": "atk/gdk/gtk/glib GTK3 bindings",
+      "dependency_chain": "Tauri Linux target dependencies",
+      "target_scope": "not compiled into the supported Windows x64 installer",
+      "reason": "unmaintained or unsound warning on an unsupported target, not a vulnerability in the Windows artifact",
+      "expires": "2026-11-30",
+      "upgrade_task": "Recheck after every Tauri upgrade and remove when Tauri no longer locks GTK3"
+    },
+    {
+      "ids": ["RUSTSEC-2024-0370"],
+      "packages": "proc-macro-error",
+      "dependency_chain": "Tauri build-time macro dependencies",
+      "target_scope": "build-time only; not present as callable application code",
+      "reason": "unmaintained warning with no patched release",
+      "expires": "2026-11-30",
+      "upgrade_task": "Remove when the upstream Tauri macro chain migrates"
+    },
+    {
+      "ids": [
+        "RUSTSEC-2025-0075",
+        "RUSTSEC-2025-0080",
+        "RUSTSEC-2025-0081",
+        "RUSTSEC-2025-0098",
+        "RUSTSEC-2025-0100"
+      ],
+      "packages": "unic 0.9 character database crates",
+      "dependency_chain": "urlpattern -> tauri-utils",
+      "target_scope": "transitive URL pattern parsing",
+      "reason": "unmaintained warnings, not reported vulnerabilities; no user-controlled URL pattern API is exposed",
+      "expires": "2026-11-30",
+      "upgrade_task": "Remove when tauri-utils replaces urlpattern/unic"
+    },
+    {
+      "ids": ["RUSTSEC-2026-0190"],
+      "packages": "anyhow 1.0.102",
+      "dependency_chain": "Tauri and Tauri build utilities",
+      "target_scope": "Windows and build-time transitive dependency",
+      "reason": "upstream unsound warning has no fixed release; SuPeiYin does not call anyhow Error::downcast_mut",
+      "expires": "2026-10-31",
+      "upgrade_task": "Upgrade immediately when anyhow publishes a fixed version and rerun cargo audit"
+    },
+    {
+      "ids": ["RUSTSEC-2026-0221"],
+      "packages": "event-listener 5.4.1",
+      "dependency_chain": "non-Windows Tauri dependency graph",
+      "target_scope": "not selected in the Windows x64 cargo tree",
+      "reason": "unsound warning is absent from the supported target dependency tree and has no fixed release",
+      "expires": "2026-10-31",
+      "upgrade_task": "Recheck upstream event-listener and Tauri lock on each release"
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import pytest
+
+from supeiyin.subtitles.canonical import (
+    build_coverage_diff,
+    canonicalize_srt_readback,
+    canonicalize_subtitle_text,
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("First line.\r\n\r\nSecond line.", "First line. Second line."),
+        ("First line.\n\nSecond line.", "First line. Second line."),
+        ("One   two\t\tthree.", "One two three."),
+        (
+            'Straight "quote", curly “quote”, it’s — complete…',
+            'Straight "quote", curly “quote”, it’s — complete…',
+        ),
+    ],
+)
+def test_coverage_canonicalizer_preserves_text_and_legal_spaces(
+    source: str,
+    expected: str,
+) -> None:
+    assert canonicalize_subtitle_text(source, "en-US") == expected
+
+
+def test_readback_uses_source_space_at_word_cue_boundary() -> None:
+    source = "First\t\tsecond."
+
+    actual = canonicalize_srt_readback(
+        source_text=source,
+        language="en-US",
+        cue_spans=((0, 5), (5, len(source))),
+        parsed_texts=("First", "second."),
+    )
+
+    assert actual == "First second."
+    assert actual == canonicalize_subtitle_text(source, "en-US")
+
+
+def test_readback_does_not_invent_space_before_attached_quote() -> None:
+    source = '"Is everyone okay?" asked.'
+    closing_quote = source.index('"', 1)
+
+    actual = canonicalize_srt_readback(
+        source_text=source,
+        language="en-US",
+        cue_spans=((0, closing_quote), (closing_quote, len(source))),
+        parsed_texts=(source[:closing_quote], source[closing_quote:]),
+    )
+
+    assert actual == source
+
+
+def test_coverage_diff_reports_first_code_points_and_edit_totals() -> None:
+    report = build_coverage_diff('He said “wait”—now…', 'He said "wait"-now...')
+
+    assert report["first_mismatch"]["expected"]["code_point"] == "U+201C"
+    assert report["first_mismatch"]["actual"]["code_point"] == "U+0022"
+    assert report["edit_counts"] == {"missing": 0, "added": 2, "replaced": 4}
+    punctuation = report["cause_checks"]["punctuation_counts"]
+    assert punctuation["quotes"] == {"expected": 2, "actual": 2}
+    assert punctuation["dashes"] == {"expected": 1, "actual": 1}
+    assert punctuation["ellipses"] == {"expected": 1, "actual": 3}

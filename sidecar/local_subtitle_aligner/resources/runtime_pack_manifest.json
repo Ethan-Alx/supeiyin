@@ -1,0 +1,107 @@
+{
+  "schema_version": 2,
+  "manifest_id": "supeiyin-alignment-runtime-packs",
+  "generated_at": "2026-08-30T00:00:00Z",
+  "policy": "Internal builds install one reproducible managed runtime from the bundled dependency lock. uv provides resumable caching; CUDA failures atomically fall back to the CPU profile.",
+  "packs": [
+    {
+      "id": "blackwell-cuda-managed",
+      "version": "1",
+      "profile": "cuda_blackwell",
+      "backend": "stable_ts_cuda",
+      "install_policy": "managed_local",
+      "python_version": "3.11",
+      "torch_version": "2.11.0+cu128",
+      "dependency_lock": "requirements-local-subtitle-runtime.txt",
+      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "managed_sources": [
+        "https://pypi.org/simple",
+        "https://download.pytorch.org/whl/cu128"
+      ],
+      "cache_policy": "resumable_uv_cache",
+      "min_compute_capability": "12.0",
+      "fallback_profile": "cpu_optimized",
+      "cuda_enabled": true,
+      "verification": "runtime_health"
+    },
+    {
+      "id": "ada-cuda-managed",
+      "version": "1",
+      "profile": "cuda_ada",
+      "backend": "stable_ts_cuda",
+      "install_policy": "managed_local",
+      "python_version": "3.11",
+      "torch_version": "2.11.0+cu128",
+      "dependency_lock": "requirements-local-subtitle-runtime.txt",
+      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "managed_sources": [
+        "https://pypi.org/simple",
+        "https://download.pytorch.org/whl/cu128"
+      ],
+      "cache_policy": "resumable_uv_cache",
+      "min_compute_capability": "8.9",
+      "max_compute_capability": "11.x",
+      "fallback_profile": "cpu_optimized",
+      "cuda_enabled": true,
+      "verification": "runtime_health"
+    },
+    {
+      "id": "modern-cuda-managed",
+      "version": "1",
+      "profile": "modern_cuda",
+      "backend": "stable_ts_cuda",
+      "install_policy": "managed_local",
+      "python_version": "3.11",
+      "torch_version": "2.11.0+cu128",
+      "dependency_lock": "requirements-local-subtitle-runtime.txt",
+      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "managed_sources": [
+        "https://pypi.org/simple",
+        "https://download.pytorch.org/whl/cu128"
+      ],
+      "cache_policy": "resumable_uv_cache",
+      "min_compute_capability": "7.5",
+      "fallback_profile": "cpu_optimized",
+      "cuda_enabled": true,
+      "verification": "runtime_health"
+    },
+    {
+      "id": "legacy-pascal-cpu-managed",
+      "version": "1",
+      "profile": "legacy_pascal_cpu",
+      "backend": "stable_ts_cpu",
+      "install_policy": "managed_local",
+      "python_version": "3.11",
+      "torch_version": "2.11.0",
+      "dependency_lock": "requirements-local-subtitle-runtime.txt",
+      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "managed_sources": [
+        "https://pypi.org/simple"
+      ],
+      "cache_policy": "resumable_uv_cache",
+      "min_compute_capability": "6.0",
+      "fallback_profile": "cpu_optimized",
+      "cuda_enabled": false,
+      "verification": "runtime_health",
+      "reason": "Pascal GPUs such as GTX 1060 use CPU alignment because the pinned CUDA wheel does not support their compute capability."
+    },
+    {
+      "id": "cpu-optimized-managed",
+      "version": "1",
+      "profile": "cpu_optimized",
+      "backend": "stable_ts_cpu",
+      "install_policy": "managed_local",
+      "python_version": "3.11",
+      "torch_version": "2.11.0",
+      "dependency_lock": "requirements-local-subtitle-runtime.txt",
+      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "managed_sources": [
+        "https://pypi.org/simple"
+      ],
+      "cache_policy": "resumable_uv_cache",
+      "fallback_profile": "cpu_optimized",
+      "cuda_enabled": false,
+      "verification": "runtime_health"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "provider": "azure_word_boundary",
+  "scope": "job",
+  "language": "en-US",
+  "anchor_count": 11,
+  "audio_duration_ms": 9900,
+  "timings": [
+    {"text": "Mr.", "start_ms": 0, "end_ms": 850},
+    {"text": "Cross", "start_ms": 900, "end_ms": 1750},
+    {"text": "found", "start_ms": 1800, "end_ms": 2650},
+    {"text": "the", "start_ms": 2700, "end_ms": 3550},
+    {"text": "pocket", "start_ms": 3600, "end_ms": 4450},
+    {"text": "watch", "start_ms": 4500, "end_ms": 5350},
+    {"text": "No", "start_ms": 5400, "end_ms": 6250},
+    {"text": "Dr.", "start_ms": 6300, "end_ms": 7150},
+    {"text": "Vale", "start_ms": 7200, "end_ms": 8050},
+    {"text": "he", "start_ms": 8100, "end_ms": 8950},
+    {"text": "said", "start_ms": 9000, "end_ms": 9850}
+  ],
+  "quality": {
+    "fixture": true,
+    "monotonic": true
+  }
+}

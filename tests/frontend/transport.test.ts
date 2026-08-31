@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { shouldUseNamedPipeFallback } from "../../src/transport.ts";
+
+test("timed-out cache cleanup may retry through the idempotent pipe path", () => {
+  assert.equal(
+    shouldUseNamedPipeFallback("POST", "/diagnostics/cache-cleanup", true),
+    true,
+  );
+});
+
+test("timed-out job creation only retries through pipe with payload idempotency", () => {
+  assert.equal(shouldUseNamedPipeFallback("POST", "/jobs", true), false);
+  assert.equal(
+    shouldUseNamedPipeFallback(
+      "POST",
+      "/jobs",
+      true,
+      JSON.stringify({ client_request_id: "request-safe-retry" }),
+    ),
+    true,
+  );
+  assert.equal(
+    shouldUseNamedPipeFallback(
+      "POST",
+      "/subtitle-jobs",
+      true,
+      JSON.stringify({ client_request_id: "subtitle-safe-retry" }),
+    ),
+    true,
+  );
+});
+
+test("timed-out non-idempotent account creation does not retry through pipe", () => {
+  assert.equal(
+    shouldUseNamedPipeFallback(
+      "POST",
+      "/accounts",
+      true,
+      JSON.stringify({ display_name: "account" }),
+    ),
+    false,
+  );
+  assert.equal(
+    shouldUseNamedPipeFallback(
+      "POST",
+      "/accounts",
+      true,
+      JSON.stringify({
+        display_name: "account",
+        client_request_id: "account-request-safe-001",
+      }),
+    ),
+    true,
+  );
+});
+
+test("timed-out reads may use the pipe fallback", () => {
+  assert.equal(shouldUseNamedPipeFallback("GET", "/jobs", true), true);
+});

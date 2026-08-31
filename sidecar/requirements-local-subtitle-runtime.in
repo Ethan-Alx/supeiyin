@@ -1,0 +1,13 @@
+# Direct requirements for the managed subtitle-alignment runtime.
+#
+# Compile this file for CPython 3.11 / Windows x64 with hashes into
+# requirements-local-subtitle-runtime.txt. Runtime installation consumes only
+# that lock file so different colleague machines receive the same dependency
+# graph even when they are installed on different dates.
+torch==2.11.0
+torchaudio==2.11.0
+setuptools<82
+wheel
+packaging
+stable-ts==2.19.1
+python-docx==1.2.0
