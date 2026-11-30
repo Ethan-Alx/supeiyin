@@ -45,7 +45,10 @@ def _job(tmp_path: Path) -> Job:
     )
 
 
-def test_publisher_writes_srt_and_internal_quality_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize("report_disk_full", [False, True])
+def test_publisher_writes_srt_and_internal_quality_report(
+    tmp_path: Path, monkeypatch, report_disk_full: bool,
+) -> None:
     job = _job(tmp_path)
     repository = Repository(tmp_path / "jobs.db")
     repository.create_job(job)
@@ -102,6 +105,22 @@ def test_publisher_writes_srt_and_internal_quality_report(tmp_path: Path) -> Non
         audio_duration_ms=5_000,
     )
 
+    report_path = tmp_path / "internal" / job.id / "subtitle_quality.json"
+    previous_report = '{"previous": "verified evidence"}'
+    if report_disk_full:
+        import errno
+
+        report_path.parent.mkdir(parents=True)
+        report_path.write_text(previous_report, encoding="utf-8")
+        path_open = Path.open
+
+        def fail_report_write(path, mode="r", *args, **kwargs):
+            if path.name.startswith("subtitle_quality.") and "w" in mode:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return path_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_report_write)
+
     published = SubtitlePublisher(
         internal_root=tmp_path / "internal",
         pipeline=SubtitlePipeline(),
@@ -122,26 +141,36 @@ def test_publisher_writes_srt_and_internal_quality_report(tmp_path: Path) -> Non
     assert published.quality["quality_level"] == "review"
     assert published.quality["subtitle_renderer"] == "fast_reliable"
     assert published.quality["large_gap_examples"][0]["chunk_sequence"] == 1
-    report = json.loads(
-        (tmp_path / "internal" / job.id / "subtitle_quality.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert report["pipeline_version"] == SubtitlePipeline.version
-    assert report["timing_source"] == "azure_word_boundary"
-    assert report["quality"]["quality_level"] == "review"
-    assert report["quality"]["timing_candidates"][0]["provider"] == "azure_word_boundary"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if report_disk_full:
+        assert report_path.read_text(encoding="utf-8") == previous_report
+        assert "No space left" in published.quality["diagnostic_report_error"]
+        assert any("quality report" in warning for warning in published.quality["warnings"])
+        assert published.quality["timing_candidates"][0]["provider"] == "azure_word_boundary"
+    else:
+        assert report["pipeline_version"] == SubtitlePipeline.version
+        assert report["timing_source"] == "azure_word_boundary"
+        assert report["quality"]["quality_level"] == "review"
+        assert report["quality"]["timing_candidates"][0]["provider"] == "azure_word_boundary"
     publications = repository.list_artifact_publications(job.id)
     assert len(publications) == 1
     assert publications[0]["artifact_kind"] == "subtitle"
     assert publications[0]["state"] == "completed"
 
 
+@pytest.mark.parametrize(
+    "long_source,report_disk_full", [(False, False), (True, False), (False, True)]
+)
 def test_publisher_failure_preserves_part_and_internal_coverage_diagnostics(
     tmp_path: Path,
+    long_source: bool,
+    report_disk_full: bool,
+    monkeypatch,
 ) -> None:
     job = _job(tmp_path)
     source = '"Expected?" after.'
+    if long_source:
+        source += " A long continuation." * 5000
     snapshot = tmp_path / "internal-source" / "input.txt"
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     snapshot.write_text(source, encoding="utf-8")
@@ -159,7 +188,7 @@ def test_publisher_failure_preserves_part_and_internal_coverage_diagnostics(
     job.input_snapshot_path = snapshot
     chunks = [Chunk.from_text(job.id, 1, source, "settings")]
     chunks[0].duration_ms = 2_000
-    cue = SubtitleCue(1, '"Xxpected?" after.', 0, len(source), 0, 2_000)
+    cue = SubtitleCue(1, source.replace("Expected", "Xxpected", 1), 0, len(source), 0, 2_000)
     quality = SubtitleQuality(
         mapping_confidence=1.0,
         source_coverage=1.0,
@@ -195,6 +224,18 @@ def test_publisher_failure_preserves_part_and_internal_coverage_diagnostics(
         audio_duration_ms=2_000,
     )
 
+    if report_disk_full:
+        import errno
+
+        path_open = Path.open
+
+        def fail_report_write(path, mode="r", *args, **kwargs):
+            if path.name.startswith("subtitle_failure.") and "w" in mode:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return path_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_report_write)
+
     with pytest.raises(ValueError, match="source text coverage changed") as captured:
         SubtitlePublisher(
             internal_root=tmp_path / "internal",
@@ -213,12 +254,23 @@ def test_publisher_failure_preserves_part_and_internal_coverage_diagnostics(
 
     assert output.with_suffix(".srt.part").is_file()
     assert not output.exists()
+    if report_disk_full:
+        assert captured.value.diagnostics["failure_stage"] == "srt_readback_coverage"
+        assert "No space left" in captured.value.diagnostics["diagnostic_report_error"]
+        return
     report_path = tmp_path / "internal" / job.id / "subtitle_failure.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert captured.value.diagnostics["diagnostic_path"] == str(report_path)
     assert report["failure_stage"] == "srt_readback_coverage"
     assert report["timing_source"] == "azure_word_boundary"
     assert report["renderer"] == "fast_reliable"
+    if long_source:
+        assert report_path.stat().st_size < 32 * 1024
+        assert report["text_identities"]["original_source_text"]["characters"] == len(source)
+        assert report["text_identities"]["original_source_text"]["truncated"] is True
+        assert len(report["texts"]["original_source_text"]) <= 256
+        assert report["coverage_diff"]["edit_counts"]["replaced"] == 1
+        return
     assert report["texts"]["original_source_text"] == source
     assert report["texts"]["speech_text"] == source
     assert report["texts"]["alignment_text"] == source

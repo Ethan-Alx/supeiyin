@@ -344,7 +344,10 @@ async def test_exhausted_rest_chunks_end_in_recoverable_failed_state(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_rest_job_recovers_failed_chunk_by_splitting_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response", ["wav", "html", "unexpected_error"])
+async def test_rest_job_recovers_failed_chunk_by_splitting_text(
+    tmp_path: Path, response: str,
+) -> None:
     source = tmp_path / "story.txt"
     source.write_text("First sentence. " * 260, encoding="utf-8")
     repository = Repository(tmp_path / "jobs.db")
@@ -387,7 +390,12 @@ async def test_rest_job_recovers_failed_chunk_by_splitting_text(tmp_path: Path) 
             recovery_attempts += 1
             current = repository.list_chunks(job.id)[0]
             recovery_states.append((current.status.value, current.request_id))
+            if response == "unexpected_error":
+                _kwargs["progress_callback"](128)
+                raise RuntimeError("transport unexpectedly stopped")
             write_wav(output_path, duration_seconds=0.05)
+            if response == "html":
+                output_path.write_bytes(b"<html>not audio</html>")
             return RestResult(
                 output_path,
                 output_path.stat().st_size,
@@ -421,6 +429,20 @@ async def test_rest_job_recovers_failed_chunk_by_splitting_text(tmp_path: Path) 
     result = await runner.run(job.id, JobControl())
     chunks = repository.list_chunks(job.id)
 
+    if response != "wav":
+        assert result.status == JobStatus.RECOVERABLE_FAILED
+        attempts = repository.list_stage_attempts(job.id, stage="rest_recovery_part")
+        assert len(attempts) == 1
+        assert attempts[0].status == "failed_terminal"
+        assert attempts[0].error_code == (
+            "REST_RECOVERY_FAILED" if response == "unexpected_error"
+            else "REST_RECOVERY_AUDIO_INVALID"
+        )
+        events = repository.list_account_usage_events(account.id, job_id=job.id)
+        assert len(events) == 1
+        assert events[0].charge_basis == "possibly_charged"
+        return
+
     assert result.status == JobStatus.COMPLETED
     assert primary_attempts == 3
     assert recovery_attempts > 1
@@ -436,7 +458,11 @@ async def test_rest_job_recovers_failed_chunk_by_splitting_text(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_rest_job_retries_recovery_part_after_network_read_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("resume_after_exhaustion", [False, True])
+async def test_rest_job_retries_recovery_part_after_network_read_error(
+    tmp_path: Path,
+    resume_after_exhaustion: bool,
+) -> None:
     source = tmp_path / "story.txt"
     source.write_text("A short sentence for recovery.", encoding="utf-8")
     repository = Repository(tmp_path / "jobs.db")
@@ -476,7 +502,8 @@ async def test_rest_job_retries_recovery_part_after_network_read_error(tmp_path:
                 primary_attempts += 1
                 raise NetworkReadError("primary failed")
             recovery_attempts += 1
-            if recovery_attempts == 1:
+            if recovery_attempts <= (3 if resume_after_exhaustion else 1):
+                _kwargs["progress_callback"](128)
                 raise NetworkReadError("recovery transient failure")
             write_wav(output_path, duration_seconds=0.05)
             return RestResult(
@@ -510,9 +537,174 @@ async def test_rest_job_retries_recovery_part_after_network_read_error(tmp_path:
     )
 
     result = await runner.run(job.id, JobControl())
+    if resume_after_exhaustion:
+        assert result.status == JobStatus.RECOVERABLE_FAILED
+        repository.reset_failed_chunks(job.id)
+        result = repository.get_job(job.id)
+        result.transition(JobStatus.QUEUED)
+        repository.save_job(result)
+        result = await runner.run(job.id, JobControl())
     chunks = repository.list_chunks(job.id)
 
     assert result.status == JobStatus.COMPLETED
-    assert primary_attempts == 3
-    assert recovery_attempts == 2
+    assert primary_attempts == (6 if resume_after_exhaustion else 3)
+    assert recovery_attempts == (4 if resume_after_exhaustion else 2)
     assert chunks[0].status.value == "completed"
+    attempts = [
+        item
+        for item in repository.list_stage_attempts(job.id)
+        if item.stage == "rest_recovery_part"
+    ]
+    assert len(attempts) == recovery_attempts
+    assert sum(item.status == "completed" for item in attempts) == 1
+    assert all(item.safe_details["source_span"] == {"start": 0, "end": 30} for item in attempts)
+    events = [
+        item
+        for item in repository.list_account_usage_events(account.id, job_id=job.id)
+        if item.mode == "recovery"
+    ]
+    assert len(events) == recovery_attempts
+    assert sum(item.charge_basis == "possibly_charged" for item in events) == recovery_attempts - 1
+    assert {item.physical_attempt_id for item in events} == {item.id for item in attempts}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", [
+    "later_failure", "before_usage", "before_parent_commit", "cancel_second_part",
+    "changed_audio", "changed_ssml_receipt", "external_source", "changed_receipt", "long_history",
+])
+async def test_rest_job_resume_reuses_completed_recovery_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str,
+) -> None:
+    monkeypatch.setattr("supeiyin.engine.rest_job.REST_RECOVERY_ATTEMPTS", 1)
+    source = tmp_path / "story.txt"
+    source.write_text("First sentence. " * 260, encoding="utf-8")
+    class ProcessExit(BaseException):
+        pass
+
+    class InterruptedRepository(Repository):
+        def record_usage_event(self, **kwargs):
+            if interruption == "before_usage" and kwargs["scope"] == "rest-recovery-0001-01":
+                raise ProcessExit()
+            return super().record_usage_event(**kwargs)
+
+        def save_chunk(self, chunk):
+            if interruption == "before_parent_commit" and chunk.status.value == "completed":
+                raise ProcessExit()
+            return super().save_chunk(chunk)
+
+    repository = InterruptedRepository(tmp_path / "jobs.db")
+    credentials = CredentialStore(service="SuPeiYin-Test", backend=MemoryKeyring())
+    account = AzureAccount.new(
+        display_name="account", region="southeastasia",
+        credential_id=credentials.put("test-secret"),
+    )
+    repository.create_account(account)
+    job = Job.new(JobCreate(
+        display_name="resume partial recovery", mode=TtsMode.REST,
+        language="en-US", account_id=account.id, region=account.region,
+        voice=VoiceSettings(
+            short_name="en-US-JennyNeural",
+            output_format=OutputFormat.WAV_24K_16BIT_MONO,
+        ),
+        input_path=source, output_dir=tmp_path / "output",
+        subtitle_requested=False,
+    ))
+    job.transition(JobStatus.QUEUED)
+    repository.create_job(job)
+    if interruption == "long_history":
+        for index in range(205):
+            repository.record_stage_attempt(
+                job_id=job.id, stage="earlier_stage", status="completed", attempt=index + 1,
+            )
+    calls: list[str] = []
+    fail_second_part = True
+
+    class Synthesizer:
+        async def synthesize(self, *, output_path: Path, **_kwargs):
+            calls.append(output_path.name)
+            if ".recovery-" not in output_path.name:
+                raise NetworkReadError("primary failed")
+            running = repository.list_stage_attempts(
+                job.id, stage="rest_recovery_part", status="running",
+            )
+            assert len(running) == 1  # Identity is durable before the network request.
+            assert running[0].id
+            if "recovery-02" in output_path.name and fail_second_part:
+                if interruption not in {
+                    "before_usage", "before_parent_commit", "cancel_second_part",
+                }:
+                    raise NetworkReadError("second recovery part failed")
+                if interruption == "cancel_second_part":
+                    _kwargs["progress_callback"](128)
+                    raise asyncio.CancelledError()
+            write_wav(output_path, duration_seconds=0.05)
+            return RestResult(output_path, output_path.stat().st_size,
+                              f"request-{len(calls)}", 0.01)
+
+    def new_runner(repo):
+        return RestJobRunner(
+            repository=repo, credentials=credentials, jobs_root=tmp_path / "job-data",
+            gates=SchedulerGates(global_jobs=2, per_key_jobs=2, per_key_requests=2),
+            synthesizer_factory=lambda _key, _region: Synthesizer(),
+        )
+
+    if interruption not in {"before_usage", "before_parent_commit", "cancel_second_part"}:
+        first = await new_runner(repository).run(job.id, JobControl())
+        assert first.status == JobStatus.RECOVERABLE_FAILED
+    else:
+        expected = asyncio.CancelledError if interruption == "cancel_second_part" else ProcessExit
+        with pytest.raises(expected):
+            await new_runner(repository).run(job.id, JobControl())
+    if interruption == "cancel_second_part":
+        cancelled = [item for item in repository.list_stage_attempts(job.id)
+                     if item.stage == "rest_recovery_part" and item.status == "interrupted"]
+        assert len(cancelled) == 1
+        assert cancelled[0].safe_details["received_bytes"] == 128
+    first_part = tmp_path / "job-data" / job.id / "chunks" / "0001.recovery-01.wav"
+    first_hash = hashlib.sha256(first_part.read_bytes()).hexdigest()
+    first_receipt = repository.list_stage_attempts(
+        job.id, stage="rest_recovery_part", status="completed",
+    )[0]
+    previous_calls = len(calls)
+    fail_second_part = False
+    # Recreate the repository and runner: reuse must be durable, not in-memory.
+    repository = Repository(tmp_path / "jobs.db")
+    repository.recover_after_process_start()
+    repository.reset_failed_chunks(job.id)
+    resumed = repository.get_job(job.id)
+    invalidated = interruption.startswith("changed_")
+    if interruption == "changed_audio":
+        data = bytearray(first_part.read_bytes())
+        data[-1] = 1  # Valid WAV, identical duration/size, different PCM content.
+        first_part.write_bytes(data)
+    elif interruption == "external_source":
+        source.write_text("This is a different manuscript.", encoding="utf-8")
+    elif interruption in {"changed_receipt", "changed_ssml_receipt"}:
+        altered = dict(first_receipt.safe_details)
+        if interruption == "changed_receipt":
+            altered["source_span"] = {"start": 99, "end": 100}
+        else:
+            altered["ssml_sha256"] = "0" * 64
+        repository.record_stage_attempt(
+            job_id=job.id, stage="rest_recovery_part", status="completed",
+            attempt_id=first_receipt.id, safe_details=altered,
+        )
+    if resumed.status != JobStatus.QUEUED:
+        resumed.transition(JobStatus.QUEUED)
+    repository.save_job(resumed)
+    result = await new_runner(repository).run(job.id, JobControl())
+
+    assert result.status == JobStatus.COMPLETED
+    assert calls[previous_calls:] == (
+        ["0001.wav"] * 3 + [f"0001.recovery-{index:02d}.wav" for index in (1, 2, 3)]
+        if invalidated else [] if interruption == "before_parent_commit"
+        else ["0001.recovery-02.wav", "0001.recovery-03.wav"]
+    )
+    assert hashlib.sha256(first_part.read_bytes()).hexdigest() == first_hash
+    events = repository.list_account_usage_events(account.id, job_id=job.id)
+    assert sum(event.physical_attempt_id == first_receipt.id for event in events) == 1
+    completed = repository.list_stage_attempts(
+        job.id, stage="rest_recovery_part", status="completed",
+    )
+    assert len(completed) == (4 if invalidated else 3)

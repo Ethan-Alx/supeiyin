@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 
 from supeiyin.subtitles.profiles import language_root
@@ -182,7 +183,7 @@ def _consume_chinese(text: str, index: int) -> tuple[int, str]:
         return number_end, "number_unit"
     character = text[index]
     if character.isalnum() and not _is_han(character):
-        return _consume_word(text, index), "word"
+        return _consume_embedded_word(text, index), "word"
     if _is_han(character):
         end = index + 1
         # A short Han run is one layout atom. This avoids breaking common
@@ -192,6 +193,32 @@ def _consume_chinese(text: str, index: int) -> tuple[int, str]:
             end += 1
         return end, "han_word"
     return index + 1, "punctuation" if not character.isalnum() else "char"
+
+
+def _consume_embedded_word(text: str, index: int) -> int:
+    """Keep a foreign word intact without consuming adjoining CJK prose.
+
+    An apostrophe joins letters inside a word; a closing quote before Han
+    text is a separate unit. Combining marks belong to their preceding letter.
+    """
+    def letter(character: str) -> bool:
+        return character.isalnum() and not (
+            _is_han(character) or _is_hiragana(character) or _is_katakana(character)
+            or "\uac00" <= character <= "\ud7af"
+        )
+
+    end = index + 1
+    while end < len(text):
+        character = text[end]
+        if letter(character) or unicodedata.category(character).startswith("M"):
+            end += 1
+        elif (character in _ASCII_BODY or character == "’") and (
+            end + 1 < len(text) and letter(text[end + 1])
+        ):
+            end += 1
+        else:
+            break
+    return end
 
 
 def analyze_language_units(text: str, language: str) -> list[LanguageUnit]:

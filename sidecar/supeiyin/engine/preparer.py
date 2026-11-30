@@ -11,7 +11,7 @@ from supeiyin.domain.voice_capabilities import voice_capabilities
 from supeiyin.engine.coordinator import CoordinatedRepository, JobCoordinator
 from supeiyin.media.atomic import atomic_replace
 from supeiyin.persistence.repository import Repository
-from supeiyin.text.ingest import snapshot_document
+from supeiyin.text.ingest import SnapshotResult, snapshot_document
 from supeiyin.text.language_service import default_language_service
 from supeiyin.text.source_document import SourceDocument
 from supeiyin.text.splitter import SplitProfile, split_text
@@ -36,15 +36,37 @@ class JobPreparer:
     def prepare(self, job_id: str) -> Job:
         job = self.repository.get_job(job_id)
         existing_chunks = self.repository.list_chunks(job_id)
-        if existing_chunks:
+        job_dir = self.jobs_root / job.id
+        snapshot_path = (
+            Path(job.input_snapshot_path) if job.input_snapshot_path and job.input_sha256
+            else job_dir / "input.txt"
+        )
+        try:
+            metadata = self.repository.get_source_document_metadata(job.id)
+        except KeyError:
+            metadata = {}
+        expected_hashes = {
+            value for value in (job.input_sha256, metadata.get("raw_sha256")) if value
+        }
+        if existing_chunks and not snapshot_path.exists() and not expected_hashes:
+            # Legacy chunk-only jobs have no recoverable original snapshot.
+            # Preserve their existing chunks; never replace them from an external file.
+            return job
+        if snapshot_path.exists() or expected_hashes:
+            data = snapshot_path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if expected_hashes and expected_hashes != {digest}:
+                raise ValueError("preparation source snapshot identity mismatch")
+            snapshot = SnapshotResult(snapshot_path, digest, len(data.decode("utf-8")))
+        else:
+            snapshot = snapshot_document(job.input_path, snapshot_path)
+        if existing_chunks and job.input_snapshot_path and job.input_sha256:
             return job
         if job.status == JobStatus.QUEUED:
             job.transition(JobStatus.PREPARING)
-        job_dir = self.jobs_root / job.id
-        snapshot_path = job_dir / "input.txt"
-        snapshot = snapshot_document(job.input_path, snapshot_path)
         text = snapshot.path.read_text(encoding="utf-8")
-        self._enforce_deferred_mode_policy(job, text)
+        if not existing_chunks:
+            self._enforce_deferred_mode_policy(job, text)
         source_document = SourceDocument.from_text(
             text,
             language=job.language,
@@ -62,11 +84,12 @@ class JobPreparer:
             profile,
             boundary_graph=boundary_graph,
         )
-        chunks = [
+        chunks = existing_chunks or [
             Chunk.from_text(job.id, chunk.sequence, chunk.text, settings_hash)
             for chunk in text_chunks
         ]
-        self.repository.add_chunks(job.id, chunks)
+        if existing_chunks and "".join(chunk.text for chunk in existing_chunks) != speech_text:
+            raise ValueError("preparation chunk/source identity mismatch")
         job.input_snapshot_path = snapshot.path
         job.input_sha256 = snapshot.sha256
         job.input_characters = snapshot.character_count
@@ -87,6 +110,8 @@ class JobPreparer:
             },
         )
         write_source_document_snapshot(job_dir / "source-document.json", source_document)
+        if not existing_chunks:
+            self.repository.add_chunks(job.id, chunks)
         self.coordinator.persist(job)
         return job
 

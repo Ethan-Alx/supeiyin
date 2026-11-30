@@ -1,19 +1,19 @@
 {
   "schema_version": 2,
   "manifest_id": "supeiyin-alignment-runtime-packs",
-  "generated_at": "2026-08-30T00:00:00Z",
+  "generated_at": "2026-09-13T00:00:00Z",
   "policy": "Internal builds install one reproducible managed runtime from the bundled dependency lock. uv provides resumable caching; CUDA failures atomically fall back to the CPU profile.",
   "packs": [
     {
       "id": "blackwell-cuda-managed",
-      "version": "1",
+      "version": "2",
       "profile": "cuda_blackwell",
       "backend": "stable_ts_cuda",
       "install_policy": "managed_local",
       "python_version": "3.11",
       "torch_version": "2.11.0+cu128",
       "dependency_lock": "requirements-local-subtitle-runtime.txt",
-      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "dependency_lock_sha256": "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044",
       "managed_sources": [
         "https://pypi.org/simple",
         "https://download.pytorch.org/whl/cu128"
@@ -26,14 +26,14 @@
     },
     {
       "id": "ada-cuda-managed",
-      "version": "1",
+      "version": "2",
       "profile": "cuda_ada",
       "backend": "stable_ts_cuda",
       "install_policy": "managed_local",
       "python_version": "3.11",
       "torch_version": "2.11.0+cu128",
       "dependency_lock": "requirements-local-subtitle-runtime.txt",
-      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "dependency_lock_sha256": "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044",
       "managed_sources": [
         "https://pypi.org/simple",
         "https://download.pytorch.org/whl/cu128"
@@ -47,14 +47,14 @@
     },
     {
       "id": "modern-cuda-managed",
-      "version": "1",
+      "version": "2",
       "profile": "modern_cuda",
       "backend": "stable_ts_cuda",
       "install_policy": "managed_local",
       "python_version": "3.11",
       "torch_version": "2.11.0+cu128",
       "dependency_lock": "requirements-local-subtitle-runtime.txt",
-      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "dependency_lock_sha256": "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044",
       "managed_sources": [
         "https://pypi.org/simple",
         "https://download.pytorch.org/whl/cu128"
@@ -67,14 +67,14 @@
     },
     {
       "id": "legacy-pascal-cpu-managed",
-      "version": "1",
+      "version": "2",
       "profile": "legacy_pascal_cpu",
       "backend": "stable_ts_cpu",
       "install_policy": "managed_local",
       "python_version": "3.11",
       "torch_version": "2.11.0",
       "dependency_lock": "requirements-local-subtitle-runtime.txt",
-      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "dependency_lock_sha256": "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044",
       "managed_sources": [
         "https://pypi.org/simple"
       ],
@@ -87,14 +87,14 @@
     },
     {
       "id": "cpu-optimized-managed",
-      "version": "1",
+      "version": "2",
       "profile": "cpu_optimized",
       "backend": "stable_ts_cpu",
       "install_policy": "managed_local",
       "python_version": "3.11",
       "torch_version": "2.11.0",
       "dependency_lock": "requirements-local-subtitle-runtime.txt",
-      "dependency_lock_sha256": "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510",
+      "dependency_lock_sha256": "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044",
       "managed_sources": [
         "https://pypi.org/simple"
       ],

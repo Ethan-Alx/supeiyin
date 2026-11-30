@@ -5,6 +5,7 @@ import type { JobAction } from "./taskUtils";
 
 export function TasksPage({
   detailOpen,
+  evidenceErrors,
   jobs,
   jobsTotal,
   queuedCount,
@@ -24,6 +25,7 @@ export function TasksPage({
   onUpdateJob,
 }: {
   detailOpen: boolean;
+  evidenceErrors?: { timingCandidates: boolean; stageEvents: boolean };
   jobs: TtsJob[];
   jobsTotal: number;
   queuedCount: number;
@@ -76,6 +78,7 @@ export function TasksPage({
           job={selectedJob}
           stageEvents={selectedJobStageEvents}
           timingCandidates={selectedJobTimingCandidates}
+          evidenceErrors={evidenceErrors}
           onClose={onCloseDetail}
           onJobAction={onUpdateJob}
           onDeleteJob={onDeleteJob}

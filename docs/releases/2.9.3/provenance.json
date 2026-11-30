@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-07-21T09:22:30.570290+00:00",
+  "product": "速配音",
+  "identifier": "com.inkforge.supeiyin",
+  "version": "2.9.3",
+  "git": {
+    "commit": "6cac3adc5d937cf081e9ed6d1ede30f7e225478c",
+    "status_short": ""
+  },
+  "build_inputs": {
+    "package_version": "2.9.3",
+    "tauri_version": "2.9.3",
+    "bundle_targets": [
+      "nsis"
+    ],
+    "external_bin": [
+      "binaries/supeiyin-sidecar"
+    ],
+    "resources": {
+      "resources/ffmpeg.exe": "resources/bin/ffmpeg.exe",
+      "resources/resource-manifest.json": "resources/resource-manifest.json",
+      "resources/user-manual.txt": "resources/user-manual.txt",
+      "resources/速配音操作手册.txt": "resources/速配音操作手册.txt"
+    }
+  },
+  "software_bill_of_materials": {
+    "path": "docs/releases/2.9.3/sbom.cdx.json",
+    "exists": true,
+    "size_bytes": 147204,
+    "sha256": "7aff4369fbafa0bf3641e315dc8c567bdceb3741caa5169855b0b14170f4cab0"
+  },
+  "release_artifacts": {
+    "version": "2.9.3",
+    "root": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin",
+    "installer": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.9.3_x64-setup.exe",
+    "resource_manifest": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\resources\\resource-manifest.json",
+    "sbom": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\docs\\releases\\2.9.3\\sbom.cdx.json",
+    "require_signatures": false,
+    "artifacts": [
+      {
+        "label": "installer",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.9.3_x64-setup.exe",
+        "exists": true,
+        "size_bytes": 72105686,
+        "sha256": "9cdd7aa2dd6206bdb004853e90dab16edc4c0b5ba774d1cc84e7bb9ba3da553c",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "PE certificate table is empty."
+      },
+      {
+        "label": "sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 45423439,
+        "sha256": "89a80087f3ac0577c0eff6e9ca402e996832bdf869ccc1c1be6cf4d5c2dac699",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "PE certificate table is empty."
+      },
+      {
+        "label": "resource:supeiyin-sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 45423439,
+        "sha256": "89a80087f3ac0577c0eff6e9ca402e996832bdf869ccc1c1be6cf4d5c2dac699",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "PE certificate table is empty."
+      },
+      {
+        "label": "resource:ffmpeg",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\resources\\ffmpeg.exe",
+        "exists": true,
+        "size_bytes": 87638016,
+        "sha256": "2ce797a0f88d7f067180338fb227f7b1928ea727bd9a4d7a1d022f7c52af71a3",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "PE certificate table is empty."
+      },
+      {
+        "label": "resource:user-manual",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\resources\\user-manual.txt",
+        "exists": true,
+        "size_bytes": 4837,
+        "sha256": "6d2e12d17d51f8e3d51fbd54063518a6830bf9fce527393272f9fe5605cfe5bc",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      },
+      {
+        "label": "resource:user-manual-original-name",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\src-tauri\\resources\\速配音操作手册.txt",
+        "exists": true,
+        "size_bytes": 4837,
+        "sha256": "6d2e12d17d51f8e3d51fbd54063518a6830bf9fce527393272f9fe5605cfe5bc",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      },
+      {
+        "label": "sbom",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\supeiyin\\docs\\releases\\2.9.3\\sbom.cdx.json",
+        "exists": true,
+        "size_bytes": 147204,
+        "sha256": "7aff4369fbafa0bf3641e315dc8c567bdceb3741caa5169855b0b14170f4cab0",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      }
+    ],
+    "warnings": [
+      "installer signature status is NotSigned",
+      "sidecar signature status is NotSigned",
+      "resource:supeiyin-sidecar signature status is NotSigned",
+      "resource:ffmpeg signature status is NotSigned"
+    ],
+    "failures": []
+  },
+  "external_requirements": {
+    "windows_code_signing": "requires a trusted code signing certificate and signing configuration",
+    "tauri_updater": "requires signed update manifests and a stable update endpoint",
+    "clean_vm_matrix": "requires external Windows 10/11 VM coverage before public rollout"
+  }
+}

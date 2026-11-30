@@ -14,10 +14,20 @@ import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
+
+from local_subtitle_aligner.operation import (
+    RuntimeOperationStopped,
+    check_operation,
+    current_operation,
+    dll_launch_lock,
+    run_controlled,
+    run_probe,
+)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_MANIFEST_PATH = PACKAGE_DIR / "resources" / "resource_manifest.json"
@@ -25,7 +35,7 @@ DEFAULT_RUNTIME_PACK_MANIFEST_PATH = PACKAGE_DIR / "resources" / "runtime_pack_m
 DEFAULT_RUNTIME_MANIFEST_KEYS_PATH = PACKAGE_DIR / "resources" / "runtime_manifest_keys.json"
 DEFAULT_RUNTIME_REQUIREMENTS = PACKAGE_DIR.parent / "requirements-local-subtitle-runtime.txt"
 RUNTIME_DEPENDENCY_LOCK_SHA256 = (
-    "6053269b87379cc767c5d0ea92ae42deb84ce998bb9581db9824190734a1b510"
+    "4294ec919314fb71195ed0470e339eb2ae056bd852022aed8f001e89351e8044"
 )
 DEFAULT_RUNTIME_WHEELHOUSE = PACKAGE_DIR.parent / "runtime-wheels"
 BUNDLED_RUNTIME_WHEELS = (
@@ -36,8 +46,7 @@ PYTORCH_CUDA_INDEX_URL = os.getenv(
     "INKFORGE_SUBTITLE_TORCH_INDEX_URL", "https://download.pytorch.org/whl/cu128"
 )
 PYTORCH_CUDA_PACKAGES = ["torch==2.11.0+cu128", "torchaudio==2.11.0+cu128"]
-_INSTALL_LOCKS_GUARD = threading.Lock()
-_INSTALL_LOCKS: dict[str, threading.Lock] = {}
+_INSTALL_LOCKS = tuple(threading.RLock() for _ in range(64))
 RUNTIME_SCHEMA_VERSION = 1
 
 
@@ -45,29 +54,49 @@ class RuntimePackManifestError(RuntimeError):
     """A runtime pack manifest is invalid, incomplete, or untrusted."""
 
 
+def _verified_runtime_backup(runtime_dir: Path, marker: Mapping) -> Path | None:
+    raw = marker.get('previous_runtime')
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        previous = Path(raw).resolve()
+        expected_parent = runtime_dir.resolve() / 'backups'
+        if (previous.parent == expected_parent and previous.name.startswith('python_env-')
+                and previous.is_dir()):
+            return previous
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 @contextmanager
 def _runtime_install_lock(
     runtime_dir: Path,
     *,
     timeout_seconds: float = 30 * 60,
+    lock_name: str = "install.lock",
 ) -> Iterator[None]:
     runtime_dir = Path(runtime_dir)
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = runtime_dir / "install.lock"
+    lock_path = runtime_dir / lock_name
     lock_key = str(lock_path.resolve()).casefold()
-    with _INSTALL_LOCKS_GUARD:
-        thread_lock = _INSTALL_LOCKS.setdefault(lock_key, threading.Lock())
-    if not thread_lock.acquire(timeout=timeout_seconds):
-        raise TimeoutError("等待另一个字幕运行环境安装任务超时")
-    handle = lock_path.open("a+b")
-    acquired_os_lock = False
+    thread_lock = _INSTALL_LOCKS[hash(lock_key) % len(_INSTALL_LOCKS)]
     deadline = time.monotonic() + timeout_seconds
+    while not thread_lock.acquire(timeout=0.05):
+        check_operation()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("等待另一个字幕运行环境安装任务超时")
+    handle = None
+    acquired_os_lock = False
     try:
+        check_operation()
+        handle = lock_path.open("a+b")
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
             handle.write(b"\0")
             handle.flush()
         while True:
+            check_operation()
             try:
                 handle.seek(0)
                 if os.name == "nt":
@@ -86,7 +115,7 @@ def _runtime_install_lock(
                 time.sleep(0.2)
         yield
     finally:
-        if acquired_os_lock:
+        if acquired_os_lock and handle is not None:
             handle.seek(0)
             if os.name == "nt":
                 import msvcrt
@@ -98,7 +127,8 @@ def _runtime_install_lock(
 
                 with suppress(OSError):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        if handle is not None:
+            handle.close()
         thread_lock.release()
 
 
@@ -328,6 +358,7 @@ class ResourceManager:
 
         for url in _candidate_urls(definition):
             for attempt in range(1, 3):
+                check_operation()
                 try:
                     self._download_to_file(definition, url, download_target, partial, progress)
                     if definition.archive_member:
@@ -343,6 +374,8 @@ class ResourceManager:
                             f"{status.label} 下载后校验失败: {status.message}"
                         )
                     return status
+                except RuntimeOperationStopped:
+                    raise
                 except (OSError, zipfile.BadZipFile, ResourceDownloadError) as exc:
                     errors.append(f"{url} attempt {attempt}: {exc}")
                     _unlink_if_exists(download_target)
@@ -412,7 +445,17 @@ class ResourceManager:
                     raise RuntimePackManifestError(
                         f"runtime archive escapes destination: {member.filename}"
                     )
-            archive.extractall(destination)
+            for member in members:
+                check_operation()
+                if member.is_dir():
+                    (destination / member.filename).mkdir(parents=True, exist_ok=True)
+                    continue
+                target = destination / member.filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("wb") as output:
+                    while chunk := source.read(512 * 1024):
+                        check_operation()
+                        output.write(chunk)
 
     def _download_to_file(
         self,
@@ -443,7 +486,13 @@ class ResourceManager:
             headers=headers,
         )
 
-        with urllib.request.urlopen(request, timeout=30) as response:
+        check_operation()
+        operation = current_operation()
+        socket_timeout = (
+            min(5.0, max(0.01, operation.deadline - time.monotonic()))
+            if operation else 30
+        )
+        with urllib.request.urlopen(request, timeout=socket_timeout) as response:
             response_status = int(
                 getattr(response, "status", 0)
                 or getattr(response, "getcode", lambda: 0)()
@@ -468,7 +517,11 @@ class ResourceManager:
             downloaded = resume_from
             with partial.open("ab" if resumed else "wb") as handle:
                 while True:
-                    chunk = response.read(1024 * 512)
+                    check_operation()
+                    # HTTPResponse.read(size) can wait forever on a trickling peer
+                    # because its per-socket timeout resets for every received byte.
+                    chunk = getattr(response, "read1", response.read)(1024 * 512)
+                    check_operation()
                     if not chunk:
                         break
                     handle.write(chunk)
@@ -483,6 +536,7 @@ class ResourceManager:
                 f"{definition.label} 下载未完成: {downloaded}/{definition.size_bytes} bytes"
             )
 
+        check_operation()
         partial.replace(download_target)
 
     def _get_definition(self, resource_id: str) -> ResourceDefinition:
@@ -554,6 +608,8 @@ class ResourceManager:
                     cuda_requested=cuda_requested,
                     selected_profile=installation_profile,
                 )
+            except RuntimeOperationStopped:
+                raise
             except Exception as exc:
                 if not cuda_requested or not allow_cpu_fallback:
                     raise
@@ -641,10 +697,12 @@ class ResourceManager:
                     cuda_requested,
                     log_path,
                     managed_python,
+                    cache_root=self.runtime_dir,
                 )
             staged_health = staging_manager.alignment_runtime_health(require_cuda=cuda_requested)
             if not staged_health.ready:
                 raise RuntimeError(f"字幕运行环境安装后仍不可用: {staged_health.message}")
+            check_operation()
             self._activate_alignment_runtime(
                 staging_manager.runtime_dir / "python_env",
                 stamp,
@@ -677,6 +735,8 @@ class ResourceManager:
         cuda_requested: bool,
         log_path: Path,
         managed_python: Path,
+        *,
+        cache_root: Path | None = None,
     ) -> Path:
         venv_dir = self.runtime_dir / "python_env"
         venv_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -693,12 +753,13 @@ class ResourceManager:
                 log_path,
             )
         runtime_python = self.runtime_python_path()
+        dependency_root = cache_root or self.runtime_dir
         if cuda_requested:
-            _install_cuda_torch(runtime_python, self.runtime_dir, progress, log_path)
+            _install_cuda_torch(runtime_python, dependency_root, progress, log_path)
         _install_runtime_requirements(
             runtime_python,
             requirements,
-            self.runtime_dir,
+            dependency_root,
             progress,
             log_path,
         )
@@ -757,10 +818,10 @@ class ResourceManager:
         if not marker_path.is_file():
             raise RuntimeError("没有可回滚的字幕运行环境记录")
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        previous = Path(str(marker.get("previous_runtime") or ""))
+        previous = _verified_runtime_backup(self.runtime_dir, marker)
         active = self.runtime_dir / "python_env"
-        if not previous.is_dir():
-            raise RuntimeError(f"上一版字幕运行环境不存在: {previous}")
+        if previous is None:
+            raise RuntimeError('没有可回滚的字幕运行环境备份，未修改当前环境')
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{time.monotonic_ns()}"
         current_backup = self.runtime_dir / "backups" / f"python_env-rollback-{stamp}"
         current_backup.parent.mkdir(parents=True, exist_ok=True)
@@ -790,14 +851,21 @@ class ResourceManager:
         model_name: str = "base",
         progress: Callable[[str], None] | None = None,
     ) -> Path:
+        # Canonical revisions live in the self-contained worker shipped by this
+        # application, so preparation and inference cannot pin different weights.
+        from supeiyin.alignment.worker import MODEL_WEIGHT_SHA256, model_weight_filename
+
         model_name = str(model_name or "base").strip()
-        model_path = self.runtime_dir / "models" / f"{model_name}.pt"
-        candidates = [model_path, Path.home() / ".cache" / "whisper" / f"{model_name}.pt"]
+        expected_sha256 = MODEL_WEIGHT_SHA256.get(model_name)
+        filename = model_weight_filename(model_name)
+        model_path = self.runtime_dir / "models" / filename
+        candidates = [model_path, Path.home() / ".cache" / "whisper" / filename]
         existing_model = next(
             (
                 candidate
                 for candidate in candidates
                 if candidate.is_file() and candidate.stat().st_size > 1024 * 1024
+                and (expected_sha256 is None or sha256_file(candidate) == expected_sha256)
             ),
             None,
         )
@@ -822,20 +890,22 @@ class ResourceManager:
         )
         if not model_path.is_file():
             raise RuntimeError(f"字幕模型下载后仍不存在: {model_path}")
+        if expected_sha256 is not None and sha256_file(model_path) != expected_sha256:
+            raise RuntimeError(f"字幕模型下载后的权重校验失败: {model_path}")
         return model_path
 
     def alignment_runtime_health(
         self,
         *,
         require_cuda: bool = False,
-        runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        runner: Callable[..., subprocess.CompletedProcess] = run_probe,
     ) -> RuntimeHealth:
         runtime_python = self.runtime_python_path()
         if not runtime_python.exists():
             return RuntimeHealth(False, f"缺少运行环境 Python: {runtime_python}")
         check_code = (
             "import importlib.util\n"
-            "missing=[name for name in ('stable_whisper','torch','docx') "
+            "missing=[name for name in ('stable_whisper','torch','docx','faster_whisper','ctranslate2') "
             "if importlib.util.find_spec(name) is None]\n"
             "if missing:\n"
             "    raise SystemExit('missing packages: ' + ', '.join(missing))\n"
@@ -882,8 +952,13 @@ class ResourceManager:
             ")\n"
         )
         try:
-            with _external_python_dll_context():
-                completed = runner(
+            managed_probe = runner is run_probe
+            probe_runner = (
+                partial(run_probe, launch_context=_external_python_dll_context)
+                if managed_probe else runner
+            )
+            with nullcontext() if managed_probe else _external_python_dll_context():
+                completed = probe_runner(
                     [str(runtime_python), "-c", check_code],
                     env=_external_python_environment(),
                     text=True,
@@ -894,6 +969,8 @@ class ResourceManager:
                     check=False,
                     **_hidden_subprocess_kwargs(),
                 )
+        except RuntimeOperationStopped:
+            raise
         except subprocess.TimeoutExpired:
             return RuntimeHealth(False, "运行环境健康检查超时")
         except (OSError, subprocess.SubprocessError) as exc:
@@ -946,13 +1023,16 @@ class ResourceManager:
             member = _find_zip_member(archive.namelist(), pattern)
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(member) as source, target.open("wb") as destination:
-                shutil.copyfileobj(source, destination)
+                while chunk := source.read(512 * 1024):
+                    check_operation()
+                    destination.write(chunk)
 
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            check_operation()
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -1099,18 +1179,17 @@ def _candidate_host_python_commands() -> list[list[str]]:
 
 def _can_create_venv(command: list[str]) -> bool:
     try:
-        with _external_python_dll_context():
-            completed = subprocess.run(
-                command + ["-c", "import sys, venv"],
-                env=_external_python_environment(),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=15,
-                check=False,
-                **_hidden_subprocess_kwargs(),
-            )
+        completed = partial(run_probe, launch_context=_external_python_dll_context)(
+            command + ["-c", "import sys, venv"],
+            env=_external_python_environment(),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=15,
+            check=False,
+            **_hidden_subprocess_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
@@ -1165,38 +1244,38 @@ def _run_install_step(
     env: dict[str, str] | None = None,
     log_path: Path | None = None,
 ) -> None:
+    check_operation()
     if progress:
         progress(f"{label}...")
     _append_install_log(log_path, f"\n[{label}] {' '.join(command)}\n")
-    try:
-        with _external_python_dll_context():
-            process = subprocess.Popen(
-                command,
-                env=env or _external_python_environment(),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                **_hidden_subprocess_kwargs(),
-            )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"{label}失败: {exc}") from exc
-
     recent: list[str] = []
-    assert process.stdout is not None
-    for raw_line in process.stdout:
+
+    def on_output(raw_line: str) -> None:
         line = raw_line.strip()
         if not line:
-            continue
+            return
+        line = line[:2048]
         _append_install_log(log_path, line + "\n")
         recent.append(line)
-        recent = recent[-8:]
+        del recent[:-8]
         if progress:
             progress(f"{label}: {line[:240]}")
 
-    code = process.wait()
-    if code != 0:
+    try:
+        completed = run_controlled(
+            command,
+            env=env or _external_python_environment(),
+            text=True, encoding="utf-8", errors="replace",
+            stderr=subprocess.STDOUT,
+            launch_context=_external_python_dll_context,
+            on_stdout=on_output,
+            **_hidden_subprocess_kwargs(),
+        )
+    except RuntimeOperationStopped:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{label}失败: {exc}") from exc
+    if completed.returncode != 0:
         detail = "\n".join(recent)
         raise RuntimeError(f"{label}失败: {detail}")
     _append_install_log(log_path, f"[{label}] 完成\n")
@@ -1223,18 +1302,17 @@ def _hidden_subprocess_kwargs() -> dict[str, int]:
 
 def _python_can_start(python_path: Path) -> bool:
     try:
-        with _external_python_dll_context():
-            completed = subprocess.run(
-                [str(python_path), "-c", "pass"],
-                env=_external_python_environment(),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=15,
-                check=False,
-                **_hidden_subprocess_kwargs(),
-            )
+        completed = partial(run_probe, launch_context=_external_python_dll_context)(
+            [str(python_path), "-c", "pass"],
+            env=_external_python_environment(),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=15,
+            check=False,
+            **_hidden_subprocess_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
@@ -1274,11 +1352,12 @@ def _external_python_dll_context(
         import ctypes
 
         set_directory = ctypes.windll.kernel32.SetDllDirectoryW
-    set_directory(None)
-    try:
-        yield
-    finally:
-        set_directory(root)
+    with dll_launch_lock():
+        set_directory(None)
+        try:
+            yield
+        finally:
+            set_directory(root)
 
 
 def _cuda_torch_install_enabled() -> bool:
@@ -1305,7 +1384,7 @@ def runtime_profile(capability: tuple[int, int] | None = None) -> str:
 _BUILTIN_RUNTIME_PACKS: dict[str, dict[str, object]] = {
     "cuda_blackwell": {
         "id": "blackwell-cuda-managed",
-        "version": "1",
+        "version": "2",
         "profile": "cuda_blackwell",
         "backend": "stable_ts_cuda",
         "install_policy": "managed_local",
@@ -1321,7 +1400,7 @@ _BUILTIN_RUNTIME_PACKS: dict[str, dict[str, object]] = {
     },
     "cuda_ada": {
         "id": "ada-cuda-managed",
-        "version": "1",
+        "version": "2",
         "profile": "cuda_ada",
         "backend": "stable_ts_cuda",
         "install_policy": "managed_local",
@@ -1338,7 +1417,7 @@ _BUILTIN_RUNTIME_PACKS: dict[str, dict[str, object]] = {
     },
     "modern_cuda": {
         "id": "modern-cuda-managed",
-        "version": "1",
+        "version": "2",
         "profile": "modern_cuda",
         "backend": "stable_ts_cuda",
         "install_policy": "managed_local",
@@ -1354,7 +1433,7 @@ _BUILTIN_RUNTIME_PACKS: dict[str, dict[str, object]] = {
     },
     "legacy_pascal_cpu": {
         "id": "legacy-pascal-cpu-managed",
-        "version": "1",
+        "version": "2",
         "profile": "legacy_pascal_cpu",
         "backend": "stable_ts_cpu",
         "install_policy": "managed_local",
@@ -1373,7 +1452,7 @@ _BUILTIN_RUNTIME_PACKS: dict[str, dict[str, object]] = {
     },
     "cpu_optimized": {
         "id": "cpu-optimized-managed",
-        "version": "1",
+        "version": "2",
         "profile": "cpu_optimized",
         "backend": "stable_ts_cpu",
         "install_policy": "managed_local",
@@ -1795,8 +1874,10 @@ def prepare_alignment_environment(
     require_runtime_python: bool,
     progress: Callable[[str], None] | None = None,
 ) -> None:
+    check_operation()
     missing_required = manager.missing_required()
     for status in missing_required:
+        check_operation()
         if not status.definition.url:
             raise FileNotFoundError(f"缺少必需资源且没有下载地址: {status.label} -> {status.path}")
         if progress:
@@ -2102,18 +2183,17 @@ def _ensure_runtime_pip(
 
 def _runtime_pip_available(runtime_python: Path) -> bool:
     try:
-        with _external_python_dll_context():
-            completed = subprocess.run(
-                [str(runtime_python), "-m", "pip", "--version"],
-                env=_external_python_environment(),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=15,
-                check=False,
-                **_hidden_subprocess_kwargs(),
-            )
+        completed = partial(run_probe, launch_context=_external_python_dll_context)(
+            [str(runtime_python), "-m", "pip", "--version"],
+            env=_external_python_environment(),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=15,
+            check=False,
+            **_hidden_subprocess_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
@@ -2236,7 +2316,7 @@ def _nvidia_compute_capability() -> tuple[int, int] | None:
     if not command:
         return None
     try:
-        completed = subprocess.run(
+        completed = run_probe(
             [command, "--query-gpu=compute_cap", "--format=csv,noheader"],
             text=True,
             encoding="utf-8",
@@ -2263,7 +2343,7 @@ def _nvidia_driver_version() -> str | None:
     if not command:
         return None
     try:
-        completed = subprocess.run(
+        completed = run_probe(
             [command, "--query-gpu=driver_version", "--format=csv,noheader"],
             text=True,
             encoding="utf-8",

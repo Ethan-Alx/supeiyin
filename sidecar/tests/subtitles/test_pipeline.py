@@ -43,7 +43,53 @@ def test_pipeline_exposes_one_layout_solver_entry_point() -> None:
     pipeline = SubtitlePipeline()
 
     assert isinstance(pipeline.layout_solver, SubtitleLayoutSolver)
-    assert pipeline.layout_solver.version == "1"
+    assert pipeline.layout_solver.version == "3"
+
+
+def test_layout_identity_binds_source_timing_display_and_validation():
+    source = "The quiet river flows."
+    options = dict(source_text=source, language="en-US",
+                   timings=[RawTiming(source, 0, 5000)], audio_duration_ms=6000)
+    pipeline = SubtitlePipeline()
+    original = pipeline.build(**options).layout_identity
+    assert original == SubtitlePipeline().build(**options).layout_identity
+    assert original["schema"] == 1
+    assert original["pipeline_version"] == SubtitlePipeline.version
+    assert source not in str(original), "identity must not duplicate the original prose"
+    changed = [
+        {"source_text": source[:-1] + "!"},
+        {"timings": [RawTiming(source, 0, 4500)]},
+        {"audio_duration_ms": 6500},
+        {"display_profile": "comfortable_two_line"},
+        {"minimum_mapping_confidence": 0.95},
+        {"maximum_unmatched_run": 64},
+        {"warning_unmatched_run": 16},
+    ]
+    identities = [pipeline.build(**{**options, **change}).layout_identity for change in changed]
+    assert len({item["key"] for item in [original, *identities]}) == 8
+    assert identities[3]["timing_sha256"] == original["timing_sha256"]
+    assert identities[3]["source_sha256"] == original["source_sha256"]
+
+    class NextLayout(SubtitlePipeline):
+        version = "next-layout-test"
+
+    assert NextLayout().build(**options).layout_identity["key"] != original["key"]
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "expected"),
+    [
+        ("Hello\r\nworld\t!", "en-US", 12),
+        ("ＡＢC", "en-US", 3),
+        ("e\u0301", "es-ES", 1),
+        ("👩\u200d💻", "en-US", 1),
+        ("中文 AB", "zh-CN", 3.5),
+        ("한글 AB", "ko-KR", 3.5),
+        ("かな AB", "ja-JP", 3.5),
+    ],
+)
+def test_display_width_preserves_ascii_and_grapheme_rules(text, language, expected):
+    assert visual_width(text, language) == expected
 
 
 def word_timings(text: str, *, duration_ms: int = 12_000) -> list[RawTiming]:
@@ -75,9 +121,9 @@ def assert_no_boundary_inside(source: str, boundaries: list[int], phrase: str) -
 
 
 def short_cue_ratio(document: SubtitleDocument, threshold_ms: int = 1_500) -> float:
-    return sum(
-        1 for cue in document.cues if cue.end_ms - cue.start_ms < threshold_ms
-    ) / max(1, len(document.cues))
+    return sum(1 for cue in document.cues if cue.end_ms - cue.start_ms < threshold_ms) / max(
+        1, len(document.cues)
+    )
 
 
 def test_character_level_timing_cannot_split_english_words() -> None:
@@ -103,6 +149,126 @@ def test_character_level_timing_cannot_split_english_words() -> None:
     )
 
 
+def test_german_final_flash_repair_does_not_cascade_past_emergency_width() -> None:
+    parts = [
+        "Er wartete ruhig. ",
+        "Dann ",
+        "ging ",
+        "sie ",
+        "langsam ",
+        "durch ",
+        "die ",
+        "lange ",
+        "offene Tür.",
+    ]
+    source = "".join(parts)
+    cues: list[SubtitleCue] = []
+    source_cursor = 0
+    time_cursor = 0
+    for index, part in enumerate(parts, start=1):
+        duration_ms = 1_000 if index == 1 else 120
+        cues.append(
+            SubtitleCue(
+                index,
+                part,
+                source_cursor,
+                source_cursor + len(part),
+                time_cursor,
+                time_cursor + duration_ms,
+            )
+        )
+        source_cursor += len(part)
+        time_cursor += duration_ms
+
+    repaired = _merge_remaining_flash_cues(
+        cues,
+        source_text=source,
+        language="de-DE",
+    )
+
+    assert all(visual_width(cue.text.strip(), "de-DE") <= 56 for cue in repaired)
+    assert all(cue.end_ms - cue.start_ms >= 500 for cue in repaired)
+    assert normalize_output_text("".join(cue.text for cue in repaired), "de-DE") == (
+        normalize_output_text(source, "de-DE")
+    )
+
+
+def test_german_closing_quotes_do_not_trigger_problem_repair_cascade() -> None:
+    parts: list[str] = []
+    for index in range(12):
+        parts.extend(
+            [
+                f"Nora wartete {index}. ",
+                "„",
+                "Feigling.",
+                "“ ",
+                f"„Dieser Satz {index} bleibt kurz und klar.",
+                "“ ",
+                "Danach ging sie weiter. ",
+            ]
+        )
+    source = "".join(parts)
+    cues: list[SubtitleCue] = []
+    source_cursor = 0
+    time_cursor = 0
+    for sequence, part in enumerate(parts, start=1):
+        cues.append(
+            SubtitleCue(
+                sequence,
+                part,
+                source_cursor,
+                source_cursor + len(part),
+                time_cursor,
+                time_cursor + 1_000,
+            )
+        )
+        source_cursor += len(part)
+        time_cursor += 1_000
+
+    repaired = _repair_problem_cues(
+        cues,
+        source_text=source,
+        language="de-DE",
+    )
+
+    assert all(visual_width(cue.text.strip(), "de-DE") <= 56 for cue in repaired)
+    assert normalize_output_text("".join(cue.text for cue in repaired), "de-DE") == (
+        normalize_output_text(source, "de-DE")
+    )
+
+
+def test_problem_repair_never_merges_unmatched_german_quotes_past_limit() -> None:
+    parts = [f"Satz {index} bleibt kurz „" for index in range(12)]
+    source = "".join(parts)
+    cues: list[SubtitleCue] = []
+    source_cursor = 0
+    time_cursor = 0
+    for sequence, part in enumerate(parts, start=1):
+        cues.append(
+            SubtitleCue(
+                sequence,
+                part,
+                source_cursor,
+                source_cursor + len(part),
+                time_cursor,
+                time_cursor + 1_000,
+            )
+        )
+        source_cursor += len(part)
+        time_cursor += 1_000
+
+    repaired = _repair_problem_cues(
+        cues,
+        source_text=source,
+        language="de-DE",
+    )
+
+    assert all(visual_width(cue.text.strip(), "de-DE") <= 56 for cue in repaired)
+    assert normalize_output_text("".join(cue.text for cue in repaired), "de-DE") == (
+        normalize_output_text(source, "de-DE")
+    )
+
+
 def test_japanese_language_unit_analyzer_protects_natural_units() -> None:
     source = "銀色のポルシェに乗り、口座の資産を信じている父はようやく雲頂閣では笑った。"
 
@@ -120,6 +286,50 @@ def test_japanese_mixed_latin_prefix_does_not_swallow_following_script() -> None
 
     assert units[0].text == "A"
     assert max(visual_width(unit.text, "ja-JP") for unit in units) <= 16
+
+
+@pytest.mark.parametrize("source,words", [
+    ("把她从A轮到C轮所有做过手脚的账目捋了一遍。", ["A", "C"]),
+    ("会把‘QJC_Loves_JL_Forever’悄悄藏进系统底层注释里的。", ["QJC_Loves_JL_Forever"]),
+    ("‘O’Connor’和‘José’说café很好。", ["O’Connor", "José", "café"]),
+    ("他说don't急，这是cafe\u0301品牌。", ["don't", "cafe\u0301"]),
+])
+def test_chinese_mixed_words_stop_at_script_and_closing_quote(source, words):
+    units = analyze_language_units(source, "zh-CN")
+    assert "".join(unit.text for unit in units) == source
+    assert [unit.text for unit in units if unit.kind == "word"] == words
+
+
+@pytest.mark.parametrize("source", [
+    "我花了三年时间，把她从A轮到C轮所有做过手脚的账目和融资节点全捋了一遍。温越，你知道她这些年从投资人手里拿了多少钱吗？",
+    "“在我心里，你永远是那个，会把‘QJC_Loves_JL_Forever’悄悄藏进系统底层注释里的、有点笨拙又无比认真的少年。”",
+])
+def test_chinese_mixed_script_paragraph_publishes_without_dangling_punctuation(source):
+    duration = len(source) * 240
+    document = SubtitlePipeline().build(source_text=source, language="zh-CN",
+        timings=character_timings(source, duration_ms=duration), audio_duration_ms=duration)
+    assert document.quality.source_coverage == 1
+    assert document.quality.hard_issue_count == 0
+
+
+def test_low_mapping_coverage_reports_paired_local_repair_windows():
+    from supeiyin.subtitles.recovery import derive_repair_windows
+    source = "".join(chr(0x4e00 + i) for i in range(400))
+    missing = {0, 1, *range(110, 123), *range(210, 225), 399}
+    timings = [RawTiming(ch, i * 250, (i + 1) * 250)
+               for i, ch in enumerate(source) if i not in missing]
+    with pytest.raises(TimingMappingError) as error:
+        SubtitlePipeline().build(source_text=source, language="zh-CN", timings=timings,
+            audio_duration_ms=100000, minimum_mapping_confidence=.95)
+    windows = derive_repair_windows({"mapping_failure":error.value.diagnostics},
+        audio_duration_ms=100000, source_length=len(source), error_message=str(error.value))
+    assert windows
+    assert len(windows) <= 16
+    assert all(w["audio_end_ms"]-w["audio_start_ms"] <= 60000 for w in windows)
+    assert all(any(w["source_start"] <= i < w["source_end"] for w in windows) for i in missing)
+    for w in windows:
+        inside = [t for t in timings if t.start_ms >= w["audio_start_ms"] and t.end_ms <= w["audio_end_ms"]]
+        assert all(t.text in source[w["source_start"]:w["source_end"]] for t in inside)
 
 
 def test_japanese_single_line_profile_is_a_generation_constraint() -> None:
@@ -341,9 +551,7 @@ def test_977_character_unmatched_run_exposes_structured_recovery_evidence() -> N
     assert evidence["first_unmatched_canonical_offset"] == 2_500
     assert evidence["longest_unmatched_run"] == 977
     assert evidence["maximum_unmatched_run"] == 256
-    assert evidence["mapping_confidence"] == pytest.approx(
-        5_000 / 5_977
-    )
+    assert evidence["mapping_confidence"] == pytest.approx(5_000 / 5_977)
     assert evidence["requires_audio_verification"] is True
     assert evidence["cause_candidates"] == [
         "localized_timing_gap_or_normalization",
@@ -355,6 +563,10 @@ def test_977_character_unmatched_run_exposes_structured_recovery_evidence() -> N
         "source_end": len(left) + len(missing) + 1,
         "left_anchor_end_ms": 10_000,
         "right_anchor_start_ms": 10_000,
+        "context_source_start": 0,
+        "context_source_end": len(source),
+        "context_audio_start_ms": 0,
+        "context_audio_end_ms": 20_000,
     }
 
 
@@ -485,7 +697,7 @@ def test_long_contiguous_unmatched_source_run_is_rejected() -> None:
         )
 
 
-def test_repeated_paragraph_is_disambiguated_by_monotonic_context() -> None:
+def test_omitted_repeated_paragraph_does_not_receive_fabricated_time() -> None:
     repeated = "The door was locked and the room was silent."
     source = (
         f"Opening context. {repeated} This first copy was not spoken. "
@@ -496,22 +708,18 @@ def test_repeated_paragraph_is_disambiguated_by_monotonic_context() -> None:
         f"Unique middle bridge. {repeated} Final unique ending."
     )
     timings = word_timings(spoken, duration_ms=18_000)
-
-    mapped, confidence = map_timings(
-        source_atoms(source, "en-US"),
-        timings,
-        audio_duration_ms=18_000,
-        minimum_confidence=0.65,
-        maximum_unmatched_run=len(repeated) + 5,
-    )
-
-    door_atoms = [item for item in mapped if item.atom.text.strip().lower() == "door"]
-    assert len(door_atoms) == 2
-    # Only the second occurrence is surrounded by the spoken timing context;
-    # the first is interpolated before the unique middle bridge.
-    assert door_atoms[0].start_ms < door_atoms[1].start_ms
-    assert door_atoms[1].start_ms >= 9_000
-    assert confidence >= 0.65
+    # The old test accepted invented millisecond timings for the omitted copy.
+    # Preserve the exact input, but require an explicit local gap failure now.
+    with pytest.raises(TimingMappingError, match="no available time") as caught:
+        map_timings(
+            source_atoms(source, "en-US"),
+            timings,
+            audio_duration_ms=18_000,
+            minimum_confidence=0.65,
+            maximum_unmatched_run=len(repeated) + 5,
+        )
+    assert caught.value.diagnostics["mapping_confidence"] >= 0.65
+    assert caught.value.diagnostics["repair_window"]["source_end"] < source.index("Unique middle")
 
 
 def test_mapping_error_reports_first_unmatched_source_offset() -> None:
@@ -522,6 +730,88 @@ def test_mapping_error_reports_first_unmatched_source_offset() -> None:
             audio_duration_ms=2_000,
             minimum_confidence=0.95,
         )
+
+
+@pytest.mark.parametrize("right_start", [1000, 900])
+def test_mapping_rejects_missing_words_with_no_available_time(right_start):
+    with pytest.raises(TimingMappingError, match="no available time") as caught:
+        map_timings(
+            source_atoms("alpha ZZZ omega", "en-US"),
+            [RawTiming("alpha", 0, 1000), RawTiming("omega", right_start, 2000)],
+            audio_duration_ms=2000,
+            minimum_confidence=0.7,
+        )
+    detail = caught.value.diagnostics
+    assert detail["failure_kind"] == "unavailable_timing_gap"
+    assert detail["available_duration_ms"] == right_start - 1000
+    assert detail["repair_window"]["source_start"] == 6
+    assert detail["repair_window"]["source_end"] == 10  # source atom includes its space
+
+
+def test_mapping_positive_gap_preserves_trusted_neighbors():
+    mapped, confidence = map_timings(
+        source_atoms("alpha ZZZ omega", "en-US"),
+        [RawTiming("alpha", 0, 1000), RawTiming("omega", 3000, 4000)],
+        audio_duration_ms=4000,
+        minimum_confidence=0.7,
+    )
+    assert (mapped[0].start_ms, mapped[0].end_ms) == (0, 1000)
+    assert (mapped[-1].start_ms, mapped[-1].end_ms) == (3000, 4000)
+    assert 1000 <= mapped[1].start_ms < mapped[1].end_ms <= 3000
+    assert confidence >= 0.7
+
+
+def test_mapping_rejects_positive_gap_that_rounds_missing_words_to_zero_time():
+    with pytest.raises(TimingMappingError, match="no available time") as caught:
+        map_timings(
+            source_atoms("alpha ZZ ZZ omega", "en-US"),
+            [RawTiming("alpha", 0, 1000), RawTiming("omega", 1001, 2000)],
+            audio_duration_ms=2000,
+            minimum_confidence=0.7,
+        )
+    assert caught.value.diagnostics["available_duration_ms"] == 1
+
+
+def test_gross_japanese_mapping_failure_requires_source_or_audio_verification() -> None:
+    source = "区役所の正面玄関を出たところで、十年前に捨てた男と再会した。"
+
+    with pytest.raises(TimingMappingError, match="timing mapping confidence") as captured:
+        map_timings(
+            source_atoms(source, "ja-JP"),
+            [RawTiming("空港で別の物語が始まった", 0, 5_000)],
+            audio_duration_ms=5_000,
+            minimum_confidence=0.95,
+        )
+
+    evidence = captured.value.diagnostics
+    assert evidence["failure_kind"] == "low_mapping_confidence"
+    assert evidence["first_unmatched_canonical_offset"] == 0
+    assert evidence["retry_same_input"] is True
+    assert evidence["required_action"] == ""
+
+
+@pytest.mark.parametrize("source,boundary,expected", [
+    ("这是前面的句子。温越，你知道吗？", 7, 8),
+    ("他说：“QJC_Loves_JL_Forever永远保留。”", 4, 3),
+])
+def test_pipeline_recovers_punctuation_boundary_without_retiming(source, boundary, expected):
+    from supeiyin.subtitles.pipeline import SubtitleCue
+
+    pipeline = SubtitlePipeline()
+
+    class InitialLayout:
+        version = "fixture"
+        def solve(self, **options):
+            return [SubtitleCue(1, source[:boundary], 0, boundary, 0, 3000),
+                    SubtitleCue(2, source[boundary:], boundary, len(source), 3000, 6000)]
+
+    pipeline.layout_solver = InitialLayout()
+    document = pipeline.build(source_text=source, language="zh-CN",
+        timings=[RawTiming(source, 0, 6000)], audio_duration_ms=6000)
+    assert document.cues[0].source_end == expected
+    assert document.cues[1].source_start == expected
+    assert [(cue.start_ms, cue.end_ms) for cue in document.cues] == [(0, 3000), (3000, 6000)]
+    assert document.quality.layout_quality["punctuation_boundary_repairs"] == 1
 
 
 def test_long_form_document_with_catastrophic_cue_density_is_rejected() -> None:
@@ -536,6 +826,19 @@ def test_long_form_document_with_catastrophic_cue_density_is_rejected() -> None:
         )
 
 
+def test_catastrophic_latin_cue_span_is_rejected_instead_of_published_as_warning() -> None:
+    source = "Donaudampfschifffahrtsgesellschaftskapitän" * 4
+
+    with pytest.raises(ValueError, match="catastrophic cue span"):
+        SubtitlePipeline().build(
+            source_text=source,
+            language="de-DE",
+            timings=[RawTiming(source, 0, 30_000)],
+            audio_duration_ms=30_000,
+            minimum_mapping_confidence=1.0,
+        )
+
+
 def test_two_hour_korean_timeline_passes_language_and_srt_publication_gates(
     tmp_path: Path,
 ) -> None:
@@ -543,8 +846,7 @@ def test_two_hour_korean_timeline_passes_language_and_srt_publication_gates(
     # sentences keep the captured timing monotonic while exercising repeated
     # Korean eojeol, punctuation, layout density and full SRT readback at scale.
     sentences = [
-        f"박씨 가족은 {index}번째 이야기를 차분하게 들려주었습니다. "
-        for index in range(1_201)
+        f"박씨 가족은 {index}번째 이야기를 차분하게 들려주었습니다. " for index in range(1_201)
     ]
     source = "".join(sentences)
     timings = [
@@ -578,8 +880,7 @@ def test_local_alignment_can_interpolate_medium_unmatched_source_run() -> None:
     source = " ".join([*prefix, *missing, *suffix])
     anchored = [*prefix, *suffix]
     timings = [
-        RawTiming(word, index * 500, index * 500 + 420)
-        for index, word in enumerate(anchored)
+        RawTiming(word, index * 500, index * 500 + 420) for index, word in enumerate(anchored)
     ]
 
     document = SubtitlePipeline().build(
@@ -753,8 +1054,7 @@ def test_short_cue_extension_never_overlaps_the_next_anchor() -> None:
 
     assert all(cue.end_ms - cue.start_ms >= 500 for cue in optimized)
     assert all(
-        left.end_ms <= right.start_ms
-        for left, right in zip(optimized, optimized[1:], strict=False)
+        left.end_ms <= right.start_ms for left, right in zip(optimized, optimized[1:], strict=False)
     )
 
 
@@ -952,9 +1252,7 @@ def test_pipeline_repairs_flash_paragraph_cue_before_final_validation() -> None:
         "a",
         "caption.",
     ]
-    times = [(0, 1_500)] * 5 + [(1_500, 3_000)] * 5 + [(3_000, 3_030)] + [
-        (3_030, 4_000)
-    ] * 9
+    times = [(0, 1_500)] * 5 + [(1_500, 3_000)] * 5 + [(3_000, 3_030)] + [(3_030, 4_000)] * 9
     timings = [
         RawTiming(word, start_ms, end_ms)
         for word, (start_ms, end_ms) in zip(words, times, strict=True)
@@ -1075,8 +1373,7 @@ def test_large_contiguous_timing_gap_is_reported_for_review() -> None:
         audio_duration_ms=560_000,
         mapping_confidence=0.9773,
         mapping_warnings=[
-            "timing source has interpolated unmatched source text "
-            "(97 canonical characters)"
+            "timing source has interpolated unmatched source text (97 canonical characters)"
         ],
     )
 

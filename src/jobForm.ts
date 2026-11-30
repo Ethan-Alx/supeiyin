@@ -188,13 +188,28 @@ export function jobRowPrimaryAction(input: {
 }
 
 export function subtitleQualityPresentation(
-  quality?: TtsJob["subtitle_quality"]
+  quality?: TtsJob["subtitle_quality"],
+  job?: Pick<TtsJob, "subtitle_status" | "subtitle_artifact" | "srt_path">
 ): SubtitleQualityPresentation {
+  if (quality?.quality_level === "cancelled" || quality?.quality_level === "interrupted") {
+    return { level: "repair", label: quality.quality_level === "cancelled" ? "字幕已取消" : "字幕已中断",
+      detail: "本次字幕未完成，尚不能发布；已保留音频和处理记录。" };
+  }
+  if (job && !["pending", "generating"].includes(job.subtitle_status || "")) {
+    const artifact = job.subtitle_artifact;
+    const completed = job.subtitle_status === "completed" &&
+      (artifact ? artifact.status === "completed" && !!artifact.srt_path : !!job.srt_path);
+    if (!completed) return { level: "repair", label: "字幕未完成",
+      detail: "当前没有已确认发布的字幕产物；音频仍可使用，请查看错误或点击“修复字幕”。" };
+  }
+  if (job && ["pending", "generating"].includes(job.subtitle_status || "") && quality?.quality_level !== "pending") {
+    return { level: "review", label: "字幕等待完成", detail: "字幕尚未完成，暂不能发布。" };
+  }
   if (!quality) {
     return {
       level: "repair",
       label: "字幕未生成",
-      detail: "音频完成后可打开任务详情，先查看恢复计划，再执行智能修复字幕。"
+      detail: "音频完成后可打开任务详情，点击“修复字幕”，程序会自动处理异常片段。"
     };
   }
   if (quality.quality_level === "pending") {
@@ -245,7 +260,7 @@ export function subtitleQualityPresentation(
     return {
       level: "repair",
       label: "需修复",
-      detail: `${hardDetail}字幕存在缺失、重叠、切词或极端时间分配问题，请按失败证据执行智能修复字幕。`
+      detail: `${hardDetail}字幕存在缺失、重叠、切词或极端时间分配问题，请点击“修复字幕”进行强化修复。`
     };
   }
   const details: string[] = [];
@@ -275,6 +290,9 @@ export function subtitleQualityPresentation(
         ? `${details.join("，")}；音频和字幕可发布，但建议抽查开头、中段和结尾。`
         : "音频和字幕可发布，但存在质量警告，建议抽查。"
     };
+  }
+  if (!hardGateFieldsKnown && quality.quality_level !== "publishable") {
+    return { level: "repair", label: "字幕质量未确认", detail: "缺少字幕校验记录，不能确认原稿覆盖或发布质量。" };
   }
   return {
     level: "publishable",
@@ -391,7 +409,7 @@ export function copyableJobDetails(
     job.job_kind === "subtitle_only" ||
     job.account_id === "local-subtitle" ||
     job.voice.short_name === "local-subtitle-only";
-  const quality = subtitleQualityPresentation(job.subtitle_quality);
+  const quality = subtitleQualityPresentation(job.subtitle_quality, job);
   const seconds = (value?: number | null) =>
     typeof value === "number" ? `${Math.round(value * 10) / 10}s` : "-";
   const bytes = (value?: number | null) => {
@@ -468,9 +486,14 @@ export function copyableJobDetails(
           (candidate.reasons || []).slice(0, 3).join("; ") || "untrusted"
         }`
     );
-  const progress = job.subtitle_quality?.alignment_progress;
+  const rawProgress = job.subtitle_quality?.alignment_progress;
+  const terminalQuality = job.subtitle_quality?.quality_level;
+  const progress = rawProgress && (terminalQuality === "cancelled" || terminalQuality === "interrupted")
+    ? { ...rawProgress, stage: terminalQuality, event: terminalQuality } : rawProgress;
   const timing = job.timing_metrics;
   const alignmentRuntime = job.subtitle_quality?.alignment_runtime;
+  const mappingCoverage = job.subtitle_quality?.mapping_failure?.mapping_confidence
+    ?? job.subtitle_quality?.mapping_confidence;
   const runtimeCudaAvailable =
     alignmentRuntime?.cuda_available ?? progress?.cuda_available ?? null;
   const runtimeCudaUsable =
@@ -535,7 +558,10 @@ export function copyableJobDetails(
     `字幕管线: ${job.subtitle_pipeline_version || "-"}`,
     `字幕渲染器: ${job.subtitle_quality?.subtitle_renderer || "-"}`,
     `缓存命中: ${job.subtitle_quality?.cache_hit ? "是" : "否"}`,
-    `Timing 可信度: ${timingTrust?.level || "-"}`,
+    `Timing 可信度: ${timingTrust?.level || "-"}（仅时序结构检查）`,
+    `原文映射覆盖: ${typeof mappingCoverage === "number" ? `${(mappingCoverage * 100).toFixed(2)}%` : "未记录"}`,
+    `字幕发布校验: ${job.subtitle_quality?.publication_passed === true ? "已通过"
+      : job.subtitle_quality?.publication_passed === false ? "未通过" : "未记录"}`,
     `Timing 提供方: ${timingTrust?.provider || "-"}`,
     `Timing 锚点: ${timingTrust?.anchor_count ?? "-"}（${
       timingTrust?.anchors_per_minute ?? "-"
@@ -565,9 +591,13 @@ export function copyableJobDetails(
     `活动请求: ${activeChunks.join(" | ") || "-"}`,
     `字幕耗时: 对齐累计 ${seconds(
       timing?.subtitle_alignment_seconds_sum
-    )} / 当前进度 ${seconds(timing?.subtitle_progress_elapsed_seconds)} / 模型加载 ${seconds(
+    )} / 本次总耗时 ${seconds(timing?.subtitle_progress_elapsed_seconds)} / 模型加载 ${seconds(
       timing?.subtitle_model_load_seconds
     )}`,
+    `本次对齐执行: ${alignmentRuntime?.inference_executed === false
+      ? alignmentRuntime.timing_candidate_reused ? "复用时间数据，未运行对齐模型" : "未运行对齐模型"
+      : alignmentRuntime?.inference_executed === true ? "已运行对齐模型" : "未记录"}`,
+    `缓存记录设备: ${alignmentRuntime?.candidate_runtime?.device_name || "未记录"}`,
     `字幕 GPU: ${
       runtimeCudaUsable === null
         ? "-"

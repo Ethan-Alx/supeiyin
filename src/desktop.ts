@@ -86,6 +86,17 @@ export async function pickOutputDirectory(currentPath?: string): Promise<string 
   return Array.isArray(selected) ? (selected[0] ?? null) : selected;
 }
 
+export async function pickSubtitleBundle(currentPath: string, directory: boolean): Promise<string | null> {
+  const title = directory ? "选择配音结果目录" : "选择配音结果 ZIP";
+  if (!isTauri()) return window.prompt(title, currentPath);
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title, directory, multiple: false, defaultPath: currentPath || undefined,
+    ...(directory ? {} : { filters: [{ name: "配音结果压缩包", extensions: ["zip"] }] }),
+  });
+  return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+}
+
 export async function pickArtifactSavePath(currentPath?: string): Promise<string | null> {
   if (!isTauri()) {
     return window.prompt("输入新的音频或字幕文件路径", currentPath ?? "");

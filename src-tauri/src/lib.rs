@@ -16,6 +16,10 @@ use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 mod file_drop;
+#[cfg(windows)]
+mod named_pipe;
+#[cfg(all(test, windows))]
+mod named_pipe_tests;
 mod sidecar_lifecycle;
 mod update_capability;
 pub mod update_recovery;
@@ -165,6 +169,22 @@ struct ProcessIdentity {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    if let Some(raw) = std::env::var_os(DESKTOP_SMOKE_DATA_DIR_ENV) {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            // Isolate the existing smoke data-directory override from an open
+            // installed app. Duplicates using this same test root still share
+            // one mutex and exercise the normal single-instance behavior.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&path, &mut hasher);
+            context.config_mut().identifier = format!(
+                "{}.smoke-{:x}",
+                context.config().identifier,
+                std::hash::Hasher::finish(&hasher)
+            );
+        }
+    }
     let app = tauri::Builder::default()
         // This must be registered before plugins that can perform startup work.
         // A second desktop process must never start another Sidecar against the
@@ -211,7 +231,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build SuPeiYin desktop app");
 
     app.run(|app_handle, event| {
@@ -538,6 +558,8 @@ fn start_sidecar(
                 .is_some_and(|pipe| named_pipe_is_healthy(pipe, &lock.token));
         let owner_alive = lock.owner_pid.is_some_and(process_is_alive);
         if should_reuse_sidecar(&lock, env!("CARGO_PKG_VERSION"), owner_alive, healthy) {
+            app.state::<SidecarLifecycleSupervisor>()
+                .attach_existing(lock_path.clone())?;
             return Ok(ListeningEvent {
                 event: "listening".to_string(),
                 port: lock.port,
@@ -976,93 +998,15 @@ fn named_pipe_roundtrip_with_timeout(
     payload: &str,
     timeout: Duration,
 ) -> Result<SidecarResponsePayload, String> {
-    let pipe_name = pipe_name.to_string();
-    let payload = payload.to_string();
-    let (sender, receiver) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let _ = sender.send(named_pipe_roundtrip_blocking(&pipe_name, &payload));
-    });
-    receiver.recv_timeout(timeout).map_err(|_| {
-        format!(
-            "named-pipe request timed out after {} ms",
-            timeout.as_millis()
-        )
-    })?
-}
-
-fn named_pipe_roundtrip_blocking(
-    pipe_name: &str,
-    payload: &str,
-) -> Result<SidecarResponsePayload, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::FromRawHandle;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            Storage::FileSystem::{
-                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-                OPEN_EXISTING,
-            },
-            System::Pipes::WaitNamedPipeW,
-        };
-
-        let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
-        wide.push(0);
-        let waited = unsafe { WaitNamedPipeW(wide.as_ptr(), 5_000) };
-        if waited == 0 {
-            return Err(format!(
-                "named-pipe wait failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-                0,
-                null_mut(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "named-pipe open failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut stream = unsafe { File::from_raw_handle(handle as _) };
-        let bytes = payload.as_bytes();
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err("named-pipe request is too large".to_string());
-        }
-        stream
-            .write_all(&(bytes.len() as u32).to_le_bytes())
-            .and_then(|_| stream.write_all(bytes))
-            .map_err(|error| format!("named-pipe write failed: {error}"))?;
-        stream
-            .flush()
-            .map_err(|error| format!("named-pipe flush failed: {error}"))?;
-        let mut header = [0_u8; 4];
-        stream
-            .read_exact(&mut header)
-            .map_err(|error| format!("named-pipe response header failed: {error}"))?;
-        let size = u32::from_le_bytes(header) as usize;
-        if size == 0 || size > 8 * 1024 * 1024 {
-            return Err("named-pipe response size is invalid".to_string());
-        }
-        let mut response = vec![0_u8; size];
-        stream
-            .read_exact(&mut response)
-            .map_err(|error| format!("named-pipe response failed: {error}"))?;
+        let response = named_pipe::roundtrip(pipe_name, payload, timeout)?;
         serde_json::from_slice::<SidecarResponsePayload>(&response)
             .map_err(|error| format!("named-pipe response JSON failed: {error}"))
     }
     #[cfg(not(windows))]
     {
-        let _ = (pipe_name, payload);
+        let _ = (pipe_name, payload, timeout);
         Err("named-pipe transport is only available on Windows".to_string())
     }
 }

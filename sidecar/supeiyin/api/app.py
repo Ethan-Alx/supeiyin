@@ -10,7 +10,9 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from csv import DictWriter
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -69,6 +71,7 @@ from supeiyin.engine.rest import RestSynthesizer
 from supeiyin.media.atomic import atomic_replace
 from supeiyin.persistence.executor import shared_database_executor
 from supeiyin.persistence.repository import Repository
+from supeiyin.subtitles.bundle_import import load_bundle_entry_async, preview_bundle_async
 from supeiyin.subtitles.pipeline import SubtitlePipeline
 from supeiyin.text.ssml import build_ssml
 
@@ -109,10 +112,7 @@ def _check_existing_command(
     if command["payload_fingerprint"] != payload_fingerprint:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "client_request_id 已被另一份请求占用；请使用新的请求 ID，"
-                "不会覆盖原任务。"
-            ),
+            detail=("client_request_id 已被另一份请求占用；请使用新的请求 ID，不会覆盖原任务。"),
         )
     try:
         return repository.get_job(str(command["job_id"]))
@@ -256,12 +256,23 @@ class ArtifactSaveAsPayload(BaseModel):
     destination_path: Path
 
 
+class SubtitleBundlePreviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bundle_path: Path
+    input_path: Path | None = None
+    input_text: str | None = Field(default=None, max_length=2_000_000)
+
+
 class CreateSubtitleJobPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     display_name: str = Field(min_length=1, max_length=180)
     language: str = Field(min_length=2, max_length=20)
-    audio_path: Path
+    audio_path: Path | None = None
+    timing_bundle_path: Path | None = None
+    bundle_entry_id: str | None = Field(default=None, pattern=r"^\d{1,4}$")
+    bundle_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     input_path: Path | None = None
     input_text: str | None = Field(default=None, max_length=2_000_000)
     output_dir: Path
@@ -427,8 +438,7 @@ def _serialize_job(
         "schema_version": 2,
         "job_kind": (
             "subtitle_only"
-            if job.account_id == "local-subtitle"
-            or job.voice.short_name == "local-subtitle-only"
+            if job.account_id == "local-subtitle" or job.voice.short_name == "local-subtitle-only"
             else "synthesis"
         ),
         "id": job.id,
@@ -476,9 +486,7 @@ def _serialize_job(
             "status": subtitle_artifact.status.value,
             "source": subtitle_artifact.source,
             "timing_source": subtitle_artifact.timing_source,
-            "srt_path": (
-                str(subtitle_artifact.srt_path) if subtitle_artifact.srt_path else None
-            ),
+            "srt_path": (str(subtitle_artifact.srt_path) if subtitle_artifact.srt_path else None),
             "pipeline_version": subtitle_artifact.pipeline_version,
             "cache_hit": subtitle_artifact.cache_hit,
             "updated_at": subtitle_artifact.updated_at.isoformat(),
@@ -530,9 +538,7 @@ def _serialize_job(
                             else None
                         ),
                         "first_byte_at": (
-                            chunk.first_byte_at.isoformat()
-                            if chunk.first_byte_at
-                            else None
+                            chunk.first_byte_at.isoformat() if chunk.first_byte_at else None
                         ),
                         "last_byte_at": (
                             chunk.last_byte_at.isoformat() if chunk.last_byte_at else None
@@ -603,9 +609,7 @@ def _serialize_stage_attempt(stage_attempt: JobStageAttempt) -> dict[str, object
         "provider": stage_attempt.provider,
         "started_at": stage_attempt.started_at.isoformat(),
         "finished_at": (
-            stage_attempt.finished_at.isoformat()
-            if stage_attempt.finished_at is not None
-            else None
+            stage_attempt.finished_at.isoformat() if stage_attempt.finished_at is not None else None
         ),
         "elapsed_ms": stage_attempt.elapsed_ms,
         "safe_details": stage_attempt.safe_details,
@@ -650,21 +654,23 @@ def _summarize_subtitle_quality(quality: dict[str, object] | None) -> dict[str, 
         "alignment_runtime": alignment_runtime if isinstance(alignment_runtime, dict) else None,
         "source_coverage": quality.get("source_coverage"),
         "mapping_confidence": quality.get("mapping_confidence"),
-        "word_split_count": int(quality.get("word_split_count") or 0),
-        "overlap_count": int(quality.get("overlap_count") or 0),
-        "flash_count": int(quality.get("flash_count") or 0),
-        "hard_issue_count": int(quality.get("hard_issue_count") or 0),
         "max_chars": quality.get("max_chars"),
         "warnings": list(quality.get("warnings") or [])[:5],
         "hard_issues": list(quality.get("hard_issues") or [])[:3],
-        "large_gap_count": int(quality.get("large_gap_count") or 0),
-        "max_gap_ms": int(quality.get("max_gap_ms") or 0),
         "layout_quality": layout_quality if isinstance(layout_quality, dict) else None,
-        "language_unit_break_count": int(quality.get("language_unit_break_count") or 0),
-        "line_width_violation_count": int(quality.get("line_width_violation_count") or 0),
-        "flicker_cue_count": int(quality.get("flicker_cue_count") or 0),
         "short_cue_ratio": quality.get("short_cue_ratio"),
         "cue_density_per_minute": quality.get("cue_density_per_minute"),
+        # Missing measurements remain absent, including explicit legacy nulls.
+        # A recorded zero is a real measurement and must still be returned.
+        **{
+            name: int(quality[name])
+            for name in (
+                "word_split_count", "overlap_count", "flash_count", "hard_issue_count",
+                "large_gap_count", "max_gap_ms", "language_unit_break_count",
+                "line_width_violation_count", "flicker_cue_count",
+            )
+            if quality.get(name) is not None
+        },
     }
 
 
@@ -761,9 +767,7 @@ def _job_timing_metrics(
         request_windows.append((chunk.request_started_at, end))
     first_started = min((start for start, _ in request_windows), default=None)
     last_seen = max((end for _, end in request_windows), default=None)
-    request_sum = sum(
-        max(0.0, (end - start).total_seconds()) for start, end in request_windows
-    )
+    request_sum = sum(max(0.0, (end - start).total_seconds()) for start, end in request_windows)
     rest_wall = (
         max(0.0, (last_seen - first_started).total_seconds())
         if first_started is not None and last_seen is not None
@@ -771,27 +775,45 @@ def _job_timing_metrics(
     )
     quality = job.subtitle_quality if isinstance(job.subtitle_quality, dict) else {}
     alignment_details = quality.get("alignment_details")
-    alignment_seconds = 0.0
+    alignment_seconds = None
     if isinstance(alignment_details, list):
         for item in alignment_details:
             if not isinstance(item, dict):
                 continue
             try:
-                alignment_seconds += float(item.get("alignment_seconds") or 0)
+                if item.get("alignment_seconds") is not None:
+                    alignment_seconds = (alignment_seconds or 0) + float(item["alignment_seconds"])
             except (TypeError, ValueError):
                 continue
     alignment_progress = quality.get("alignment_progress")
     progress_elapsed = None
     model_load_seconds = None
+    runtime = quality.get("alignment_runtime")
+    if isinstance(runtime, dict):
+        if runtime.get("inference_executed") is False:
+            alignment_seconds = 0.
+            model_load_seconds = 0.
+        elif runtime.get("model_load_seconds") is not None:
+            with suppress(TypeError, ValueError):
+                model_load_seconds = float(runtime["model_load_seconds"])
     if isinstance(alignment_progress, dict):
         try:
             progress_elapsed = float(alignment_progress.get("elapsed_seconds") or 0)
         except (TypeError, ValueError):
             progress_elapsed = None
         try:
-            model_load_seconds = float(alignment_progress.get("model_load_seconds") or 0)
+            if alignment_progress.get("model_load_seconds") is not None:
+                model_load_seconds = float(alignment_progress["model_load_seconds"])
         except (TypeError, ValueError):
             model_load_seconds = None
+    execution = quality.get("subtitle_execution")
+    if job.subtitle_status == SubtitleStatus.GENERATING:
+        execution = (alignment_progress.get("subtitle_execution")
+                     if isinstance(alignment_progress, dict) else None)
+    if isinstance(execution, dict):
+        alignment_seconds = execution.get("alignment_seconds")
+        model_load_seconds = execution.get("model_load_seconds")
+        progress_elapsed = execution.get("elapsed_seconds")
     return {
         "job_created_at": job.created_at.isoformat(),
         "job_updated_at": job.updated_at.isoformat(),
@@ -805,7 +827,9 @@ def _job_timing_metrics(
         "rest_first_byte_wait_seconds_max": (
             round(max(first_byte_waits), 3) if first_byte_waits else None
         ),
-        "subtitle_alignment_seconds_sum": round(alignment_seconds, 3),
+        "subtitle_alignment_seconds_sum": (
+            round(alignment_seconds, 3) if alignment_seconds is not None else None
+        ),
         "subtitle_progress_elapsed_seconds": (
             round(progress_elapsed, 3) if progress_elapsed is not None else None
         ),
@@ -1028,6 +1052,7 @@ def create_app(
             }
         )
         return payload
+
     repository.interrupt_active_maintenance_tasks()
     event_loop_lag = EventLoopLagMonitor()
     app.state.event_loop_lag = event_loop_lag
@@ -1067,10 +1092,7 @@ def create_app(
 
     @app.middleware("http")
     async def require_session_token(request: Request, call_next):
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("access-control-request-method")
-        ):
+        if request.method == "OPTIONS" and request.headers.get("access-control-request-method"):
             return await call_next(request)
         authorization = request.headers.get("Authorization", "")
         if authorization != f"Bearer {session_token}":
@@ -1137,11 +1159,7 @@ def create_app(
         if callable(activity_snapshot):
             job_activity = activity_snapshot()
         lifecycle_snapshot = getattr(job_manager, "lifecycle_snapshot", None)
-        lifecycle = (
-            lifecycle_snapshot()
-            if callable(lifecycle_snapshot)
-            else {"state": "ready"}
-        )
+        lifecycle = lifecycle_snapshot() if callable(lifecycle_snapshot) else {"state": "ready"}
         lifecycle_state = str(lifecycle.get("state") or "ready")
         transport_ready = database_status == "ok" and manager_status == "ready"
         status_value = lifecycle_state if transport_ready else "not_ready"
@@ -1216,6 +1234,8 @@ def create_app(
         nonlocal runtime_repair_state
         state_lock = threading.Lock()
         progress_messages: list[str] = []
+        cancel_event = threading.Event()
+        worker_task: asyncio.Task | None = None
 
         def on_progress(message: str) -> None:
             safe_message = str(message).strip()[:500]
@@ -1242,12 +1262,17 @@ def create_app(
             status="running",
         )
         try:
-            runtime_status = await asyncio.to_thread(
-                AlignmentRuntimeManager().repair,
-                prefer_cuda=payload.prefer_cuda,
-                model=payload.model,
-                progress=on_progress,
+            worker_task = asyncio.create_task(
+                asyncio.to_thread(
+                    AlignmentRuntimeManager().repair,
+                    prefer_cuda=payload.prefer_cuda,
+                    model=payload.model,
+                    progress=on_progress,
+                    cancel_event=cancel_event,
+                ),
+                name=f"runtime-repair-worker-{task_id}",
             )
+            runtime_status = await asyncio.shield(worker_task)
             result = {
                 "task_id": task_id,
                 "status": "completed",
@@ -1264,6 +1289,36 @@ def create_app(
                 result=result,
             )
             return result
+        except asyncio.CancelledError:
+            cancel_event.set()
+            cleanup_complete = True
+            if worker_task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=15)
+                except TimeoutError:
+                    # A worker can itself finish with TimeoutError. Distinguish
+                    # that terminal result from our wait deadline expiring.
+                    cleanup_complete = worker_task.done()
+                except Exception:
+                    # Cooperative cancellation terminates the worker with an exception.
+                    pass
+            result = {
+                "task_id": task_id,
+                "status": "interrupted",
+                "stage": "运行环境修复已中断，可在下次启动时接续",
+                "progress_messages": list(progress_messages),
+                "cleanup_complete": cleanup_complete,
+            }
+            runtime_repair_state = result
+            await database_executor.run(
+                repository.update_maintenance_task, task_id,
+                status="interrupted", result=result,
+            )
+            if not cleanup_complete:
+                raise RuntimeError(
+                    "runtime repair worker did not stop before shutdown deadline"
+                ) from None
+            raise
         except Exception as exc:
             failure = _classify_runtime_repair_error(exc)
             result = {
@@ -1898,9 +1953,7 @@ def create_app(
                 job,
                 command_scope="synthesis" if payload.client_request_id else None,
                 client_request_id=payload.client_request_id,
-                payload_fingerprint=(
-                    payload_fingerprint if payload.client_request_id else None
-                ),
+                payload_fingerprint=(payload_fingerprint if payload.client_request_id else None),
             )
         except sqlite3.IntegrityError as exc:
             if inline_input_path is not None:
@@ -1944,6 +1997,17 @@ def create_app(
             include_quality=False,
         )
 
+    @app.post("/subtitle-imports/preview")
+    async def preview_subtitle_bundle(payload: SubtitleBundlePreviewPayload) -> dict[str, object]:
+        try:
+            return await preview_bundle_async(
+                payload.bundle_path,
+                input_path=payload.input_path,
+                input_text=payload.input_text,
+            )
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
+
     @app.post("/subtitle-jobs", status_code=status.HTTP_201_CREATED)
     async def create_subtitle_job(payload: CreateSubtitleJobPayload) -> dict[str, object]:
         if job_manager is None:
@@ -1966,7 +2030,7 @@ def create_app(
                     existing_by_command,
                     repository,
                     batch_capability_cache,
-            )
+                )
             try:
                 existing_job = await database_executor.run(
                     repository.get_job,
@@ -1980,17 +2044,42 @@ def create_app(
                     repository,
                     batch_capability_cache,
                 )
-        audio_path = Path(payload.audio_path)
-        if not audio_path.is_file():
+        bundle_entry = None
+        if payload.timing_bundle_path is not None:
+            if payload.audio_path is not None or payload.bundle_entry_id is None:
+                raise HTTPException(
+                    status_code=422, detail="结果包导入需选择一项，且不能同时指定外部音频"
+                )
+            try:
+                bundle_entry = await load_bundle_entry_async(
+                    payload.timing_bundle_path, payload.bundle_entry_id,
+                    expected_fingerprint=payload.bundle_fingerprint,
+                    input_path=payload.input_path, input_text=payload.input_text,
+                )
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
+            audio_path = Path(bundle_entry["_local_audio_path"] or bundle_entry["audio_name"])
+        else:
+            if (
+                payload.audio_path is None
+                or payload.bundle_entry_id is not None
+                or payload.bundle_fingerprint is not None
+            ):
+                raise HTTPException(status_code=422, detail="请选择音频文件或有效结果包")
+            audio_path = Path(payload.audio_path)
+        if bundle_entry is None and not audio_path.is_file():
             raise HTTPException(status_code=422, detail=f"音频文件不存在：{audio_path}")
         output_dir = Path(payload.output_dir)
         inline_input_path: Path | None = None
-        if payload.input_text is not None and payload.input_text.strip():
+        input_text = (
+            bundle_entry["_source_text"] if bundle_entry is not None else payload.input_text
+        )
+        if input_text is not None and input_text.strip():
             inline_input_path = await database_executor.run(
                 _persist_inline_input,
                 repository,
                 display_name=payload.display_name,
-                text=payload.input_text,
+                text=input_text,
             )
             input_path = inline_input_path
         elif payload.input_path is not None:
@@ -2023,22 +2112,34 @@ def create_app(
         )
         if idempotent_job_id is not None:
             job.id = idempotent_job_id
+        if bundle_entry is not None and bundle_entry["_local_audio_path"] is None:
+            jobs_root = Path(
+                getattr(job_manager, "jobs_root", repository.database_path.parent / "jobs")
+            )
+            audio_path = jobs_root / job.id / ("imported-audio" + extension)
         job.status = JobStatus.COMPLETED
         job.total_chunks = 0
         job.completed_chunks = 0
         job.failed_chunks = 0
         job.input_snapshot_path = input_path
         job.input_sha256 = None
-        job.input_characters = (
-            len(payload.input_text) if payload.input_text is not None else 0
-        )
+        job.input_characters = len(input_text) if input_text is not None else 0
         job.merged_path = audio_path
         job.srt_path = None
         job.subtitle_source = None
         job.subtitle_status = SubtitleStatus.PENDING
         job.subtitle_pipeline_version = SubtitlePipeline.version
         job.subtitle_timing_source = None
-        job.subtitle_quality = None
+        job.subtitle_quality = {"timing_bundle": {
+            "bundle_path": str(payload.timing_bundle_path), "entry_id": payload.bundle_entry_id,
+            "fingerprint": bundle_entry["fingerprint"],
+            "source_origin": bundle_entry["source_origin"],
+            "audio_name": bundle_entry["audio_name"],
+            "source_sha256": bundle_entry["source_sha256"],
+            "audio_sha256": bundle_entry["audio_sha256"], "word_count": bundle_entry["word_count"],
+            "usable_word_count": bundle_entry["usable_word_count"],
+            "sentence_count": bundle_entry["sentence_count"],
+        }} if bundle_entry is not None else None
         job.error_code = None
         job.error_message = None
         job.revision += 1
@@ -2049,9 +2150,7 @@ def create_app(
                 job,
                 command_scope="subtitle" if payload.client_request_id else None,
                 client_request_id=payload.client_request_id,
-                payload_fingerprint=(
-                    payload_fingerprint if payload.client_request_id else None
-                ),
+                payload_fingerprint=(payload_fingerprint if payload.client_request_id else None),
             )
         except sqlite3.IntegrityError as exc:
             if inline_input_path is not None:
@@ -2092,9 +2191,7 @@ def create_app(
             jobs = repository.list_jobs()
             commands = repository.list_job_commands(job.id for job in jobs)
             summary_contexts = repository.load_job_summary_context(jobs)
-            feature_flags = FeatureFlagRegistry(
-                feature_flags_path(repository.database_path.parent)
-            )
+            feature_flags = FeatureFlagRegistry(feature_flags_path(repository.database_path.parent))
             return [
                 _serialize_job(
                     job,
@@ -2130,9 +2227,7 @@ def create_app(
             )
             commands = repository.list_job_commands(job.id for job in result["items"])
             summary_contexts = repository.load_job_summary_context(result["items"])
-            feature_flags = FeatureFlagRegistry(
-                feature_flags_path(repository.database_path.parent)
-            )
+            feature_flags = FeatureFlagRegistry(feature_flags_path(repository.database_path.parent))
             return {
                 "schema_version": 2,
                 "page": result["page"],
@@ -2230,10 +2325,7 @@ def create_app(
                         except KeyError as exc:
                             raise HTTPException(
                                 status_code=409,
-                                detail=(
-                                    "账号幂等记录存在但关联账号缺失，"
-                                    "请先导出诊断包。"
-                                ),
+                                detail=("账号幂等记录存在但关联账号缺失，请先导出诊断包。"),
                             ) from exc
                 request_digest = (
                     hashlib.sha256(f"account:{request_id}".encode()).hexdigest()[:24]
@@ -2243,9 +2335,7 @@ def create_app(
                 credential_id = credentials.put(
                     payload.api_key,
                     credential_id=(
-                        f"credential_request_{request_digest}"
-                        if request_digest
-                        else None
+                        f"credential_request_{request_digest}" if request_digest else None
                     ),
                 )
                 account = AzureAccount.new(
@@ -2332,7 +2422,8 @@ def create_app(
             and await database_executor.run(
                 repository.credential_snapshot_reference_count,
                 account.credential_id,
-            ) == 0
+            )
+            == 0
         ):
             await asyncio.to_thread(credentials.delete, account.credential_id)
         if should_clear_batch_cache and batch_capability_cache is not None:
@@ -2502,10 +2593,13 @@ def create_app(
             await database_executor.run(repository.delete_account, account_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="account not found") from exc
-        if await database_executor.run(
-            repository.credential_snapshot_reference_count,
-            account.credential_id,
-        ) == 0:
+        if (
+            await database_executor.run(
+                repository.credential_snapshot_reference_count,
+                account.credential_id,
+            )
+            == 0
+        ):
             await asyncio.to_thread(credentials.delete, account.credential_id)
         catalog_cache.delete(account_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -2639,8 +2733,7 @@ def create_app(
         preview_dir.mkdir(parents=True, exist_ok=True)
         safe_voice = safe_output_name(voice.short_name.replace(":", "_"))
         output_path = preview_dir / (
-            f"preview_{safe_voice}_{uuid4().hex[:8]}"
-            f"{output_extension(voice.output_format)}"
+            f"preview_{safe_voice}_{uuid4().hex[:8]}{output_extension(voice.output_format)}"
         )
         try:
             result = await RestSynthesizer(api_key, account.region).synthesize(
@@ -2775,14 +2868,20 @@ def create_app(
             raise HTTPException(status_code=503, detail="job manager is unavailable")
         options = payload or RebuildSubtitlesPayload()
         try:
+            async_rebuild = getattr(job_manager, "rebuild_subtitles_async", None)
+            kwargs = dict(
+                force_local=options.force_local,
+                clear_cache=options.clear_cache,
+                low_confidence_only=options.low_confidence_only,
+                relayout_only=options.relayout_only,
+            )
+            job = (
+                await async_rebuild(job_id, **kwargs)
+                if callable(async_rebuild)
+                else job_manager.rebuild_subtitles(job_id, **kwargs)
+            )
             return await _serialize_job_async(
-                job_manager.rebuild_subtitles(
-                    job_id,
-                    force_local=options.force_local,
-                    clear_cache=options.clear_cache,
-                    low_confidence_only=options.low_confidence_only,
-                    relayout_only=options.relayout_only,
-                ),
+                job,
                 repository,
                 batch_capability_cache,
             )
@@ -2798,6 +2897,15 @@ def create_app(
             raise HTTPException(status_code=503, detail="job manager is unavailable")
         options = payload or RebuildSubtitlesPayload()
         try:
+            async_preview = getattr(job_manager, "preview_subtitle_recovery_async", None)
+            if callable(async_preview):
+                return await async_preview(
+                    job_id,
+                    force_local=options.force_local,
+                    clear_cache=options.clear_cache,
+                    low_confidence_only=options.low_confidence_only,
+                    relayout_only=options.relayout_only,
+                )
             return await database_executor.run(
                 job_manager.preview_subtitle_recovery,
                 job_id,
@@ -2880,6 +2988,14 @@ def create_app(
             )
 
     lifecycle.add_startup(_resume_interrupted_maintenance)
+
+    async def _stop_runtime_repair() -> None:
+        if runtime_repair_task is not None and not runtime_repair_task.done():
+            runtime_repair_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await runtime_repair_task
+
+    lifecycle.add_shutdown(_stop_runtime_repair)
 
     return app
 
@@ -3020,8 +3136,7 @@ def _classify_runtime_repair_error(exc: Exception) -> dict[str, object]:
             "cpu_fallback_available": True,
         }
     if any(
-        token in message
-        for token in ("download", "urlerror", "timed out", "connection", "network")
+        token in message for token in ("download", "urlerror", "timed out", "connection", "network")
     ):
         return {
             "error_code": "runtime_download_failed",
@@ -3127,9 +3242,7 @@ def _local_service_status(
     data_dir: Path,
     log_paths: list[Path],
 ) -> dict[str, object]:
-    started_monotonic = float(
-        getattr(app.state, "started_monotonic", _PROCESS_STARTED_MONOTONIC)
-    )
+    started_monotonic = float(getattr(app.state, "started_monotonic", _PROCESS_STARTED_MONOTONIC))
     uptime_seconds = max(0.0, time.monotonic() - started_monotonic)
     return {
         "pid": os.getpid(),
@@ -3366,8 +3479,7 @@ def _recent_error_summary(repository: Repository, jobs: list[Job]) -> dict[str, 
                 continue
             message = (chunk.error_message or chunk.error_code)[:500]
             is_azure = any(
-                token in message or token in chunk.error_code
-                for token in azure_error_prefixes
+                token in message or token in chunk.error_code for token in azure_error_prefixes
             )
             errors.append(
                 {

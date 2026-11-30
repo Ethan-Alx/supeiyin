@@ -10,6 +10,7 @@ import {
   pickAudioFile,
   pickInputFile,
   pickOutputDirectory,
+  pickSubtitleBundle,
   pickArtifactSavePath,
   requestNotificationAccess,
   restartLocalService,
@@ -68,6 +69,7 @@ import type {
   JobPreflightResult,
   SupportDiagnostic,
   SubtitleRebuildOptions,
+  SubtitleBundlePreview,
   TimingCandidate,
   TtsJob,
 } from "./types";
@@ -86,6 +88,10 @@ import { subtitleLanguageOptions } from "./languages";
 
 const FAVORITE_VOICES_KEY = "supeiyin.favoriteVoices.v1";
 const SIDEBAR_COLLAPSED_KEY = "supeiyin.sidebarCollapsed.v1";
+
+function subtitleBundleInputKey(form: SubtitleOnlyFormState): string {
+  return JSON.stringify([form.bundlePath.trim(), form.inputPath.trim(), form.inputText]);
+}
 
 type ResourceLoadState =
   | "loading_local"
@@ -244,10 +250,13 @@ export function App() {
   const [jobsTotal, setJobsTotal] = useState(0);
   const [jobsPage, setJobsPage] = useState(1);
   const [selectedJobId, setSelectedJobId] = useState<string>("");
-  const [selectedJobTimingCandidates, setSelectedJobTimingCandidates] = useState<
-    TimingCandidate[]
-  >([]);
-  const [selectedJobStageEvents, setSelectedJobStageEvents] = useState<JobStageAttempt[]>([]);
+  const [selectedJobEvidence, setSelectedJobEvidence] = useState<{
+    jobId: string;
+    revision: number;
+    timingCandidates: TimingCandidate[];
+    stageEvents: JobStageAttempt[];
+    errors: { timingCandidates: boolean; stageEvents: boolean };
+  } | null>(null);
   const [taskDetailOpen, setTaskDetailOpen] = useState(
     () => readUserPreferences().taskDetailOpenByDefault,
   );
@@ -276,6 +285,9 @@ export function App() {
   });
   const [form, setForm] = useState<WorkbenchFormState>(initialWorkbenchForm);
   const [subtitleForm, setSubtitleForm] = useState<SubtitleOnlyFormState>({
+    importMode: "audio",
+    bundlePath: "",
+    bundleEntryId: "",
     displayName: "",
     audioPath: "",
     inputPath: "",
@@ -283,6 +295,49 @@ export function App() {
     outputDir: "D:\\速配音输出",
     language: "en-US",
   });
+  const [bundlePreview, setBundlePreview] = useState<{ key: string; result: SubtitleBundlePreview } | null>(null);
+  const [previewingBundle, setPreviewingBundle] = useState(false);
+  const bundleInputKey = useMemo(() => subtitleBundleInputKey(subtitleForm),
+    [subtitleForm.bundlePath, subtitleForm.inputPath, subtitleForm.inputText]);
+  const currentBundlePreview = bundlePreview?.key === bundleInputKey ? bundlePreview.result : null;
+
+  async function chooseSubtitleBundle(directory: boolean) {
+    const selected = await pickSubtitleBundle(subtitleForm.bundlePath, directory);
+    if (selected) setSubtitleForm((current) => ({ ...current, bundlePath: selected, bundleEntryId: "" }));
+  }
+
+  async function previewSubtitleBundle() {
+    if (previewingBundle || !subtitleForm.bundlePath.trim()) return;
+    const key = bundleInputKey;
+    setPreviewingBundle(true);
+    try {
+      const result = await api.previewSubtitleBundle({
+        bundle_path: subtitleForm.bundlePath.trim(),
+        ...(subtitleForm.inputText.trim() ? { input_text: subtitleForm.inputText }
+          : subtitleForm.inputPath.trim() ? { input_path: subtitleForm.inputPath.trim() } : {}),
+      });
+      setBundlePreview({ key, result });
+      setSubtitleForm((current) => subtitleBundleInputKey(current) === key ? {
+        ...current, bundleEntryId: result.entries.length === 1 ? result.entries[0].entry_id : "",
+      } : current);
+    } catch (error) {
+      setBundlePreview(null);
+      setToast(`结果包预检失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setPreviewingBundle(false);
+    }
+  }
+
+  const automaticBundlePreviewKey = useRef("");
+  useEffect(() => {
+    if (subtitleForm.importMode !== "bundle" || !subtitleForm.bundlePath.trim()
+      || previewingBundle || automaticBundlePreviewKey.current === bundleInputKey) return;
+    const timer = window.setTimeout(() => {
+      automaticBundlePreviewKey.current = bundleInputKey;
+      void previewSubtitleBundle();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [bundleInputKey, subtitleForm.importMode, previewingBundle]);
 
   useEffect(() => {
     let disposed = false;
@@ -306,7 +361,8 @@ export function App() {
         }
         if (page === "subtitle") {
           setSubtitleForm((current) => applySubtitleDrop(current, decision.assignments));
-          setToast("已从拖放载入仅字幕文件；语言和输出目录保持不变");
+          setToast(decision.assignments["subtitle-bundle"]
+            ? "已载入结果包，正在读取词时间和原稿" : "已载入音频或原稿");
         }
       },
     }).then((cleanup) => {
@@ -529,6 +585,11 @@ export function App() {
     () => jobs.find((job) => job.id === selectedJobId),
     [jobs, selectedJobId],
   );
+  const currentEvidence = selectedJobEvidence?.jobId === selectedJobId
+    && selectedJobEvidence.revision === (selectedJob?.revision ?? 0)
+    ? selectedJobEvidence : null;
+  const selectedJobTimingCandidates = currentEvidence?.timingCandidates ?? [];
+  const selectedJobStageEvents = currentEvidence?.stageEvents ?? [];
 
   useEffect(() => {
     if (!selectedJobId) return;
@@ -546,24 +607,30 @@ export function App() {
 
   useEffect(() => {
     if (!selectedJobId) {
-      setSelectedJobTimingCandidates([]);
-      setSelectedJobStageEvents([]);
+      setSelectedJobEvidence(null);
       return;
     }
     let cancelled = false;
-    void Promise.all([
+    void Promise.allSettled([
       api.jobTimingCandidates(selectedJobId),
       api.jobStageEvents(selectedJobId),
     ])
       .then(([timingResult, stageResult]) => {
         if (cancelled) return;
-        setSelectedJobTimingCandidates(timingResult.items);
-        setSelectedJobStageEvents(stageResult.items);
+        setSelectedJobEvidence({
+          jobId: selectedJobId,
+          revision: selectedJob?.revision ?? 0,
+          timingCandidates: timingResult.status === "fulfilled" ? timingResult.value.items : [],
+          stageEvents: stageResult.status === "fulfilled" ? stageResult.value.items : [],
+          errors: {
+            timingCandidates: timingResult.status === "rejected",
+            stageEvents: stageResult.status === "rejected",
+          },
+        });
       })
       .catch(() => {
         if (cancelled) return;
-        setSelectedJobTimingCandidates([]);
-        setSelectedJobStageEvents([]);
+        setSelectedJobEvidence(null);
       });
     return () => {
       cancelled = true;
@@ -658,9 +725,12 @@ export function App() {
       "merging",
       "subtitling",
       "packaging",
-    ].includes(job.status),
+    ].includes(job.status) || (job.subtitle_status === "generating" &&
+      !["queued", "waiting_subtitle_slot"].includes(job.subtitle_quality?.alignment_progress?.stage || "")),
   ).length;
-  const queuedCount = jobs.filter((job) => job.status === "queued").length;
+  const queuedCount = jobs.filter((job) => job.status === "queued" ||
+    (["pending", "generating"].includes(job.subtitle_status || "") &&
+      ["queued", "waiting_subtitle_slot"].includes(job.subtitle_quality?.alignment_progress?.stage || ""))).length;
   const failedCount = jobs.filter((job) => job.status === "failed").length;
 
   function rememberJobStatuses(nextJobs: TtsJob[]) {
@@ -685,26 +755,20 @@ export function App() {
     rememberJobStatuses(nextJobs);
   }
 
-  function applyJobs(nextJobs: TtsJob[], notify = false): TtsJob[] {
+  function applyJobs(nextJobs: TtsJob[], notify = false, append = false): TtsJob[] {
     const sorted = sortJobs(nextJobs);
-    if (notify) {
-      notifyTerminalTransitions(sorted);
-    } else {
-      rememberJobStatuses(sorted);
-    }
-    setJobs(sorted);
+    const incomingIds = new Set(nextJobs.map((job) => job.id));
+    setJobs((current) => {
+      // Resolve against the state at delivery, not the render that started
+      // this request. A detail or action response may have arrived meanwhile.
+      const merged = sortJobs(mergeJobs(current, nextJobs).filter((job) =>
+        append || incomingIds.has(job.id) || job.id === selectedJobId,
+      ));
+      if (notify) notifyTerminalTransitions(merged);
+      else rememberJobStatuses(merged);
+      return merged;
+    });
     return sorted;
-  }
-
-  function isDetailedJob(job?: TtsJob): boolean {
-    return Boolean(
-      job?.chunk_summaries ||
-        job?.subtitle_quality?.source_coverage !== undefined ||
-        job?.subtitle_quality?.quality_issues ||
-        job?.subtitle_quality?.alignment_details ||
-        job?.subtitle_quality?.timing_candidates ||
-        job?.subtitle_quality?.alignment_runtime
-    );
   }
 
   function mergeJobPreservingDetail(
@@ -712,19 +776,31 @@ export function App() {
     incomingJob: TtsJob,
   ): TtsJob {
     if (!currentJob) return incomingJob;
-    if (isDetailedJob(incomingJob) || currentJob.id !== selectedJobId) {
-      return { ...currentJob, ...incomingJob };
-    }
-    if (!isDetailedJob(currentJob)) {
-      return { ...currentJob, ...incomingJob };
-    }
+    const currentRevision = currentJob.revision ?? 0;
+    const incomingRevision = incomingJob.revision ?? 0;
+    if (incomingRevision < currentRevision) return currentJob;
+    if (incomingRevision > currentRevision) return incomingJob;
+    // Legacy jobs may not carry a revision. Keep their timestamp ordering.
+    if (incomingJob.updated_at < currentJob.updated_at) return currentJob;
+    const fullDetail = Array.isArray(incomingJob.chunk_summaries);
+    if (fullDetail) return { ...currentJob, ...incomingJob };
     return {
       ...currentJob,
       ...incomingJob,
       chunk_summaries: currentJob.chunk_summaries,
-      subtitle_quality: currentJob.subtitle_quality,
-      audio_artifact: currentJob.audio_artifact ?? incomingJob.audio_artifact,
-      subtitle_artifact: currentJob.subtitle_artifact ?? incomingJob.subtitle_artifact,
+      subtitle_quality: incomingJob.subtitle_quality === undefined ? currentJob.subtitle_quality
+        : incomingJob.subtitle_quality === null ? null
+        // Same-revision summaries truncate candidate/warning arrays. Retain
+        // full detail when available; a null response remains an explicit clear.
+        : Array.isArray(currentJob.chunk_summaries)
+          ? { ...incomingJob.subtitle_quality, ...currentJob.subtitle_quality }
+          : { ...currentJob.subtitle_quality, ...incomingJob.subtitle_quality },
+      audio_artifact: incomingJob.audio_artifact === undefined ? currentJob.audio_artifact
+        : incomingJob.audio_artifact ? { ...currentJob.audio_artifact, ...incomingJob.audio_artifact }
+        : undefined,
+      subtitle_artifact: incomingJob.subtitle_artifact === undefined ? currentJob.subtitle_artifact
+        : incomingJob.subtitle_artifact ? { ...currentJob.subtitle_artifact, ...incomingJob.subtitle_artifact }
+        : undefined,
     };
   }
 
@@ -746,15 +822,7 @@ export function App() {
     });
     setJobsTotal(pageResult.total);
     setJobsPage(pageResult.page);
-    const preservedSelected = jobs.filter(
-      (job) =>
-        job.id === selectedJobId &&
-        !pageResult.items.some((incoming) => incoming.id === job.id),
-    );
-    const nextJobs = options.append
-      ? mergeJobs(jobs, pageResult.items)
-      : mergeJobs(preservedSelected, pageResult.items);
-    return applyJobs(nextJobs, Boolean(options.notify));
+    return applyJobs(pageResult.items, Boolean(options.notify), Boolean(options.append));
   }
 
   function applyJobDetail(detail: TtsJob) {
@@ -1188,11 +1256,17 @@ export function App() {
     if (submittingSubtitleJob) {
       return;
     }
-    if (!subtitleForm.audioPath.trim()) {
+    const bundleMode = subtitleForm.importMode === "bundle";
+    const selectedEntry = currentBundlePreview?.entries.find((entry) => entry.entry_id === subtitleForm.bundleEntryId);
+    if (bundleMode && !selectedEntry?.can_relayout) {
+      setToast("请先预检结果包并选择可用的配音结果");
+      return;
+    }
+    if (!bundleMode && !subtitleForm.audioPath.trim()) {
       setToast("请选择要匹配字幕的音频文件");
       return;
     }
-    if (!subtitleForm.inputPath.trim() && !subtitleForm.inputText.trim()) {
+    if (!bundleMode && !subtitleForm.inputPath.trim() && !subtitleForm.inputText.trim()) {
       setToast("请选择原稿文件或粘贴原稿正文");
       return;
     }
@@ -1203,14 +1277,18 @@ export function App() {
     const payloadWithoutRequestId: CreateSubtitleJobPayload = {
       display_name:
         subtitleForm.displayName.trim() ||
-        taskNameForSelectedFile(subtitleForm.audioPath) ||
+        taskNameForSelectedFile(bundleMode ? selectedEntry!.audio_name : subtitleForm.audioPath) ||
         "仅字幕任务",
       language: subtitleForm.language,
-      audio_path: subtitleForm.audioPath.trim(),
+      ...(bundleMode ? {
+        timing_bundle_path: subtitleForm.bundlePath.trim(),
+        bundle_entry_id: selectedEntry!.entry_id,
+        bundle_fingerprint: selectedEntry!.fingerprint,
+      } : { audio_path: subtitleForm.audioPath.trim() }),
       output_dir: subtitleForm.outputDir.trim(),
       ...(subtitleForm.inputText.trim()
         ? { input_text: subtitleForm.inputText }
-        : { input_path: subtitleForm.inputPath.trim() }),
+        : subtitleForm.inputPath.trim() ? { input_path: subtitleForm.inputPath.trim() } : {}),
     };
     const payload: CreateSubtitleJobPayload = {
       ...payloadWithoutRequestId,
@@ -1621,18 +1699,7 @@ export function App() {
           );
           return;
         }
-        const changed = plan.changed_dimensions.length
-          ? plan.changed_dimensions.join("、")
-          : "无额外变化";
-        if (
-          !window.confirm(
-            `智能修复字幕计划\n\n上次失败：${plan.failure_class}\n` +
-              `本次范围：${plan.estimated_scope}\n` +
-              `改变项：${changed}\n\n确认执行？`,
-          )
-        ) {
-          return;
-        }
+        setToast("正在启动强化修复，程序会自动处理异常片段；可能比首次生成耗时更长");
       }
       const nextJob =
         action === "pause"
@@ -1848,6 +1915,7 @@ export function App() {
           selectedJobId={selectedJobId}
           selectedJobStageEvents={selectedJobStageEvents}
           selectedJobTimingCandidates={selectedJobTimingCandidates}
+          evidenceErrors={currentEvidence?.errors}
           onCloseDetail={() => setTaskDetailOpen(false)}
           onCopyDetails={copyJobDiagnostics}
           onDeleteJob={deleteJob}
@@ -1873,6 +1941,10 @@ export function App() {
           runningCount={runningCount}
           selectedJobId={selectedJobId}
           submitting={submittingSubtitleJob}
+          bundlePreview={currentBundlePreview}
+          previewingBundle={previewingBundle}
+          onChooseBundle={chooseSubtitleBundle}
+          onPreviewBundle={previewSubtitleBundle}
           onChooseAudio={chooseSubtitleAudioFile}
           onChooseInput={chooseSubtitleInputFile}
           onChooseOutput={chooseSubtitleOutputDirectory}

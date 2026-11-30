@@ -59,3 +59,7 @@ test("timed-out non-idempotent account creation does not retry through pipe", ()
 test("timed-out reads may use the pipe fallback", () => {
   assert.equal(shouldUseNamedPipeFallback("GET", "/jobs", true), true);
 });
+
+test("read-only bundle preview may retry through pipe without creating a task", () => {
+  assert.equal(shouldUseNamedPipeFallback("POST", "/subtitle-imports/preview", true), true);
+});

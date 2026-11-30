@@ -8,7 +8,7 @@
 - **RC 现场验证**：证据绑定同一个 clean、签名 RC Build ID。
 - **stable 交付**：该 RC 已原样晋升并正式分发。
 
-当前仓库为 `3.0.0-dev`。除表中明确说明外，尚无 RC 现场验证或 stable 交付结论。
+当前仓库为 `3.1.4` 受控 internal 版本，字幕管线 `3.5.6`。构建身份与验收见 [3.1.4 记录](../releases/3.1.4/README.md)。除表中明确说明外，尚无 RC 现场验证或公开 stable 交付结论。
 
 | 能力 | 源码实现 | 自动化/开发证据 | RC 现场状态 | Stable |
 |---|---|---|---|---|
@@ -29,6 +29,8 @@
 | 日语字幕 | 是 | grapheme、kinsoku、引号、25-token fallback 通过 | 历史 160-anchor/2h 实音待完成 | 否 |
 | 韩语字幕 | 是 | eojeol/Jamo、完整 fixture、7,206 秒合成时间轴通过 | 真实 2h 音频/GPU 待完成 | 否 |
 | 智能字幕恢复 | 是 | RecoveryPlan、指纹、局部窗口测试通过 | 历史失败现场 replay 待完成 | 否 |
+| 外部Batch结果包导入 | 是 | 目录/ZIP预检、配对、词时间复用及完整SRT发布回读；模型/TTS为0 | 句级证据不冒充词精度；真实听辨及原生交互矩阵待完成 | 否 |
+| 局部修复写盘失败接续 | 是 | 临时/持续ENOSPC、保留产物、重启与清缓存身份回归通过 | 真实磁盘/杀软环境待完成 | 否 |
 | 字幕/音频独立产物状态 | 是 | 硬门禁与 warning 回归通过 | 安装版任务抽样待完成 | 否 |
 | Alignment runtime 管理 | 是 | staging、续传、校验、回滚、fallback 测试通过 | 正式签名 pack 和 clean Windows 待完成 | 否 |
 | CPU/GTX 1060/RTX 4060/RTX 5060 选择 | 是 | profile 与 CUDA kernel 探测测试通过 | 四类真实机器矩阵待完成 | 否 |

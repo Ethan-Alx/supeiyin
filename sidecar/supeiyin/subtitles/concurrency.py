@@ -16,6 +16,7 @@ def _worker_count() -> int:
 
 @dataclass
 class _SubtitleWorkerGate:
+    loop: asyncio.AbstractEventLoop
     semaphore: asyncio.Semaphore
     lock: asyncio.Lock
     waiting: int = 0
@@ -23,12 +24,39 @@ class _SubtitleWorkerGate:
 
 
 _GATE: _SubtitleWorkerGate | None = None
+_LAYOUT_GATE: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+async def _run_layout(build, **options):
+    """Bound CPU/memory work without blocking API, cancellation or heartbeats."""
+    global _LAYOUT_GATE
+    loop = asyncio.get_running_loop()
+    if _LAYOUT_GATE is None or _LAYOUT_GATE[0] is not loop:
+        _LAYOUT_GATE = (loop, asyncio.Semaphore(2))
+    async with _LAYOUT_GATE[1]:
+        work = asyncio.create_task(asyncio.to_thread(build, **options))
+        cancelled = False
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # The synchronous calculation cannot be cancelled halfway.
+                # Keep its reservation until it finishes; never publish it.
+                cancelled = True
+        if cancelled:
+            # Retrieve any worker error before propagating cancellation.
+            if not work.cancelled():
+                work.exception()
+            raise asyncio.CancelledError()
+        return work.result()
 
 
 def _gate() -> _SubtitleWorkerGate:
     global _GATE
-    if _GATE is None:
+    loop = asyncio.get_running_loop()
+    if _GATE is None or _GATE.loop is not loop:
         _GATE = _SubtitleWorkerGate(
+            loop=loop,
             semaphore=asyncio.Semaphore(_worker_count()),
             lock=asyncio.Lock(),
         )
@@ -44,22 +72,26 @@ async def subtitle_worker_slot(
         gate.waiting += 1
         queue_position = gate.waiting
         active = gate.active
-    if progress_callback is not None:
-        progress_callback(
-            {
-                "stage": "waiting_subtitle_slot",
-                "event": "queued",
-                "message": "waiting for local subtitle worker",
-                "queue_position": queue_position,
-                "active_workers": active,
-                "max_workers": _worker_count(),
-            }
-        )
-    await gate.semaphore.acquire()
+    acquired = False
+    registered_active = False
     try:
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "stage": "waiting_subtitle_slot",
+                    "event": "queued",
+                    "message": "waiting for local subtitle worker",
+                    "queue_position": queue_position,
+                    "active_workers": active,
+                    "max_workers": _worker_count(),
+                }
+            )
+        await gate.semaphore.acquire()
+        acquired = True
         async with gate.lock:
-            gate.waiting = max(0, gate.waiting - 1)
+            gate.waiting -= 1
             gate.active += 1
+            registered_active = True
             queue_position = gate.waiting
             active = gate.active
         if progress_callback is not None:
@@ -76,5 +108,9 @@ async def subtitle_worker_slot(
         yield
     finally:
         async with gate.lock:
-            gate.active = max(0, gate.active - 1)
-        gate.semaphore.release()
+            if registered_active:
+                gate.active -= 1
+            else:
+                gate.waiting -= 1
+        if acquired:
+            gate.semaphore.release()

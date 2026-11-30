@@ -26,6 +26,7 @@ import type {
   SupportDiagnostic,
   SubtitleRebuildOptions,
   SubtitleRecoveryPlan,
+  SubtitleBundlePreview,
   TtsJob,
   UsageAdjustmentPayload,
   UsageAdjustmentResult,
@@ -92,6 +93,7 @@ async function fetchWithDeadline(
       "__TAURI_INTERNALS__" in window &&
       (safeRead || parsedUrl.pathname.startsWith("/jobs") ||
         parsedUrl.pathname.startsWith("/subtitle-jobs") ||
+        parsedUrl.pathname === "/subtitle-imports/preview" ||
         parsedUrl.pathname.startsWith("/accounts") ||
         parsedUrl.pathname.startsWith("/diagnostics"));
     // A browser/WebView can be blocked from loopback by a host firewall or
@@ -569,6 +571,14 @@ async function mockRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if ((path === "/jobs" || path.startsWith("/jobs?")) && (!init || init.method === "GET")) {
     return mockJobs as T;
   }
+  if (path === "/subtitle-imports/preview" && init?.method === "POST") {
+    return { schema_version: 1, entries: [{
+      entry_id: "0", audio_name: "0001.mp3", source_origin: "summary_ssml",
+      source_preview: "这是一份用于界面预览的配音文稿。", source_characters: 19,
+      word_count: 12, usable_word_count: 12, sentence_count: 1, duration_ms: 6000,
+      timing_level: "word", can_relayout: true, issues: [], fingerprint: "0".repeat(64),
+    }] } as T;
+  }
   if (path === "/subtitle-jobs" && init?.method === "POST") {
     const payload = JSON.parse(String(init.body ?? "{}")) as CreateSubtitleJobPayload;
     const createdAt = new Date().toISOString();
@@ -594,7 +604,7 @@ async function mockRequest<T>(path: string, init?: RequestInit): Promise<T> {
       total_chunks: 1,
       completed_chunks: 1,
       failed_chunks: 0,
-      merged_path: payload.audio_path,
+      merged_path: payload.audio_path ?? `${payload.timing_bundle_path}/0001.mp3`,
       subtitle_status: "generating",
       subtitle_requested: true,
       created_at: createdAt,
@@ -659,7 +669,7 @@ async function mockRequest<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (path === "/diagnostics/support") {
     return {
-      version: "3.0.0",
+      version: "3.0.1",
       database_path: "mock://jobs.db",
       local_service: {
         pid: 1000,
@@ -971,6 +981,10 @@ export const api = {
     request<TtsJob>("/subtitle-jobs", {
       method: "POST",
       body: JSON.stringify(payload)
+    }, 30_000),
+  previewSubtitleBundle: (payload: { bundle_path: string; input_path?: string; input_text?: string }) =>
+    request<SubtitleBundlePreview>("/subtitle-imports/preview", {
+      method: "POST", body: JSON.stringify(payload),
     }, 30_000),
   pauseJob: (jobId: string) => request<TtsJob>(`/jobs/${jobId}/pause`, { method: "POST" }),
   resumeJob: (jobId: string) => request<TtsJob>(`/jobs/${jobId}/resume`, { method: "POST" }),

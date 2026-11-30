@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -178,7 +179,10 @@ def test_managed_runtime_manifest_rejects_duplicate_pack_ids(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(resource_runtime.RuntimePackManifestError, match="duplicate runtime pack id"):
+    with pytest.raises(
+        resource_runtime.RuntimePackManifestError,
+        match="duplicate runtime pack id",
+    ):
         resource_runtime.load_runtime_packs(
             manifest,
             require_signature=False,
@@ -791,6 +795,33 @@ def test_failed_staged_install_keeps_active_runtime_intact(tmp_path, monkeypatch
     assert not (runtime_dir / "active-runtime.json").exists()
 
 
+def test_retry_keeps_dependency_cache_outside_discarded_staging(tmp_path, monkeypatch):
+    root = tmp_path / 'runtime'
+    requirements = tmp_path / 'requirements.txt'
+    requirements.write_text('test', encoding='utf-8')
+    manager = resource_runtime.ResourceManager(runtime_dir=root)
+    caches = []
+    monkeypatch.setattr(resource_runtime, 'runtime_profile', lambda: 'modern_cuda')
+    monkeypatch.setattr(resource_runtime.ResourceManager, 'alignment_runtime_health',
+                        lambda *a, **k: resource_runtime.RuntimeHealth(False, 'missing'))
+    monkeypatch.setattr(resource_runtime, '_prepare_runtime_python', lambda *a: tmp_path / 'python.exe')
+    monkeypatch.setattr(resource_runtime, '_create_runtime_venv', lambda *a: None)
+
+    def interrupted_download(_python, runtime_dir, *args):
+        cache = runtime_dir / 'uv-cache'
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / 'cached-artifact').write_text('verified download', encoding='utf-8')
+        caches.append(cache)
+        raise RuntimeError('network interrupted')
+
+    monkeypatch.setattr(resource_runtime, '_install_cuda_torch', interrupted_download)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='network interrupted'):
+            manager.install_alignment_runtime(requirements, prefer_cuda=True, allow_cpu_fallback=False)
+    assert caches == [root / 'uv-cache'] * 2
+    assert (caches[0] / 'cached-artifact').is_file()
+
+
 def test_alignment_runtime_can_roll_back_last_active_environment(tmp_path) -> None:
     runtime_dir = tmp_path / "runtime"
     active = runtime_dir / "python_env"
@@ -815,6 +846,26 @@ def test_alignment_runtime_can_roll_back_last_active_environment(tmp_path) -> No
         (runtime_dir / "active-runtime.json").read_text(encoding="utf-8")
     )
     assert marker["runtime_id"].startswith("rollback-")
+
+
+@pytest.mark.parametrize('previous', [None, '', '.', 'outside'])
+def test_runtime_rollback_rejects_missing_or_external_backup_before_moving(tmp_path, monkeypatch, previous):
+    root = tmp_path / 'runtime'
+    active = root / 'python_env'
+    active.mkdir(parents=True)
+    (active / 'preserved.txt').write_text('active', encoding='utf-8')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    raw = str(outside) if previous == 'outside' else previous
+    (root / 'active-runtime.json').write_text(json.dumps({'previous_runtime': raw}), encoding='utf-8')
+
+    def unexpected_move(*args, **kwargs):
+        raise AssertionError('invalid rollback must not move any directory')
+
+    monkeypatch.setattr(resource_runtime.shutil, 'move', unexpected_move)
+    with pytest.raises(RuntimeError, match='备份|回滚|上一版'):
+        resource_runtime.ResourceManager(runtime_dir=root).rollback_alignment_runtime()
+    assert (active / 'preserved.txt').read_text(encoding='utf-8') == 'active'
 
 
 def test_install_alignment_runtime_prefers_managed_uv_when_host_python_is_missing(
@@ -1114,6 +1165,9 @@ def test_resource_manager_reuses_ffmpeg_supplied_by_desktop_installer(
 def test_preload_alignment_model_uses_managed_runtime_and_runtime_model_cache(
     tmp_path, monkeypatch
 ) -> None:
+    from supeiyin.alignment.worker import MODEL_WEIGHT_SHA256
+
+    monkeypatch.setitem(MODEL_WEIGHT_SHA256, "base", hashlib.sha256(b"model" * 300_000).hexdigest())
     runtime_dir = tmp_path / "runtime"
     runtime_python = runtime_dir / "python_env" / "Scripts" / "python.exe"
     runtime_python.parent.mkdir(parents=True)
@@ -1141,6 +1195,9 @@ def test_preload_alignment_model_uses_managed_runtime_and_runtime_model_cache(
 
 
 def test_preload_alignment_model_reuses_existing_whisper_cache(tmp_path, monkeypatch) -> None:
+    from supeiyin.alignment.worker import MODEL_WEIGHT_SHA256
+
+    monkeypatch.setitem(MODEL_WEIGHT_SHA256, "base", hashlib.sha256(b"model" * 300_000).hexdigest())
     home = tmp_path / "home"
     cached_model = home / ".cache" / "whisper" / "base.pt"
     cached_model.parent.mkdir(parents=True)
@@ -1154,6 +1211,37 @@ def test_preload_alignment_model_reuses_existing_whisper_cache(tmp_path, monkeyp
     manager = resource_runtime.ResourceManager(runtime_dir=tmp_path / "runtime")
 
     assert manager.preload_alignment_model("base") == cached_model
+
+
+@pytest.mark.parametrize("valid_download", [False, True])
+def test_preload_rejects_corrupt_named_weights_and_checks_download(
+    tmp_path, monkeypatch, valid_download
+):
+    from supeiyin.alignment.worker import MODEL_WEIGHT_SHA256
+
+    expected = b"verified model" * 100_000
+    monkeypatch.setitem(MODEL_WEIGHT_SHA256, "base", hashlib.sha256(expected).hexdigest())
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty-home")
+    manager = resource_runtime.ResourceManager(runtime_dir=tmp_path / "runtime")
+    python = manager.runtime_python_path()
+    python.parent.mkdir(parents=True)
+    python.touch()
+    model = manager.runtime_dir / "models" / "base.pt"
+    model.parent.mkdir()
+    model.write_bytes(b"corrupt model" * 100_000)
+    calls = []
+
+    def install(*_args, **_kwargs):
+        calls.append(1)
+        model.write_bytes(expected if valid_download else b"still invalid" * 100_000)
+
+    monkeypatch.setattr(resource_runtime, "_run_install_step", install)
+    if valid_download:
+        assert manager.preload_alignment_model("base") == model
+    else:
+        with pytest.raises(RuntimeError, match="权重校验失败"):
+            manager.preload_alignment_model("base")
+    assert calls == [1]
 
 
 def test_alignment_runtime_health_uses_clean_external_python_environment(
@@ -1196,22 +1284,17 @@ def test_install_step_decodes_utf8_japanese_output_on_windows_locale(
 ) -> None:
     seen_options: dict[str, object] = {}
 
-    class FakeProcess:
-        stdout = iter(["日本語字幕を準備中\n"])
+    real_popen = subprocess.Popen
 
-        @staticmethod
-        def wait():
-            return 0
-
-    def fake_popen(_command, **kwargs):
+    def observed_popen(command, **kwargs):
         seen_options.update(kwargs)
-        return FakeProcess()
+        return real_popen(command, **kwargs)
 
     messages: list[str] = []
-    monkeypatch.setattr(resource_runtime.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(resource_runtime.subprocess, "Popen", observed_popen)
 
     resource_runtime._run_install_step(
-        ["python.exe", "-c", "print('日本語字幕を準備中')"],
+        [sys.executable, "-c", "print('日本語字幕を準備中')"],
         messages.append,
         "预下载字幕模型",
         log_path=tmp_path / "install.log",

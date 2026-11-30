@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
-_EXTERNAL_PROCESS_DLL_LOCK = threading.Lock()
+from local_subtitle_aligner.operation import dll_launch_lock
+
 _PYINSTALLER_PYTHON_ENV_KEYS = {
     "PYTHONHOME",
     "PYTHONPATH",
@@ -42,7 +42,7 @@ def external_python_dll_context(
         yield
         return
     setter = set_directory or _set_windows_dll_directory
-    with _EXTERNAL_PROCESS_DLL_LOCK:
+    with dll_launch_lock():
         setter(None)
         try:
             yield

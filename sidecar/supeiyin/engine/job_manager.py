@@ -5,6 +5,8 @@ import hashlib
 import json
 import shutil
 import time
+import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -15,6 +17,7 @@ from supeiyin.domain.models import (
     ChunkStatus,
     InvalidTransition,
     Job,
+    JobDesiredState,
     JobStatus,
     SubtitleStatus,
     TtsMode,
@@ -28,7 +31,7 @@ from supeiyin.media.audio import AudioValidationError, validate_audio
 from supeiyin.media.publisher import ArtifactPublisher
 from supeiyin.persistence.executor import DatabaseExecutor, shared_database_executor
 from supeiyin.persistence.repository import Repository
-from supeiyin.subtitles.concurrency import subtitle_worker_slot
+from supeiyin.subtitles.bundle_import import load_materialized_timings, materialize_bundle_entry
 from supeiyin.subtitles.failure import (
     apply_subtitle_failure_diagnostics,
     diagnostics_for_subtitle_error,
@@ -42,9 +45,19 @@ from supeiyin.subtitles.recovery import (
     derive_repair_windows,
 )
 from supeiyin.subtitles.service import SubtitleService
-from supeiyin.text.ingest import snapshot_document
+from supeiyin.subtitles.timing_store import TimingCandidateStore
+from supeiyin.text.ingest import SnapshotResult, read_document, snapshot_document
 from supeiyin.text.language_service import default_language_service
 from supeiyin.text.source_document import SourceDocument
+
+_RECOVERY_IO = DatabaseExecutor(max_workers=2, max_queue=8)
+
+
+@dataclass(frozen=True)
+class _PreparedSubtitleRebuild:
+    revision: int
+    plan: SubtitleRecoveryPlan
+    existing_srt_sha256: str | None
 
 
 class JobRunner(Protocol):
@@ -140,14 +153,13 @@ class JobManager:
                         job.status == JobStatus.COMPLETED
                         and job.merged_path is not None
                         and job.subtitle_requested
-                        and job.subtitle_status in {
+                        and job.subtitle_status
+                        in {
                             SubtitleStatus.PENDING,
                             SubtitleStatus.GENERATING,
                         }
                     ):
-                        subtitle_job_ids.append(
-                            (job.id, job.account_id == "local-subtitle")
-                        )
+                        subtitle_job_ids.append((job.id, job.account_id == "local-subtitle"))
                     self._recovery_processed += 1
                     if self._recovery_processed % 25 == 0:
                         await asyncio.sleep(0)
@@ -185,12 +197,8 @@ class JobManager:
         """Return bounded, non-sensitive scheduler state for health diagnostics."""
         return {
             "active_jobs": sum(not task.done() for task in self._tasks.values()),
-            "active_subtitles": sum(
-                not task.done() for task in self._subtitle_tasks.values()
-            ),
-            "active_pauses": sum(
-                not task.done() for task in self._pause_tasks.values()
-            ),
+            "active_subtitles": sum(not task.done() for task in self._subtitle_tasks.values()),
+            "active_pauses": sum(not task.done() for task in self._pause_tasks.values()),
             "retained_job_tasks": len(self._tasks),
             "retained_subtitle_tasks": len(self._subtitle_tasks),
             "retained_pause_tasks": len(self._pause_tasks),
@@ -280,14 +288,12 @@ class JobManager:
             )
             job.subtitle_quality = quality
             await self.database_executor.run(self.repository.save_job, job)
-            return await self._run_subtitles(job_id, force_local=True)
+            return await self._run_subtitles(job_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             failed = await self.database_executor.run(self.repository.get_job, job_id)
-            failed.status = (
-                JobStatus.COMPLETED if failed.merged_path else JobStatus.FAILED
-            )
+            failed.status = JobStatus.COMPLETED if failed.merged_path else JobStatus.FAILED
             failed.subtitle_status = SubtitleStatus.NEEDS_REPAIR
             failed.subtitle_pipeline_version = SubtitlePipeline.version
             failed.error_code = "SUBTITLE_IMPORT_PREFLIGHT_FAILED"
@@ -320,19 +326,85 @@ class JobManager:
         if job.merged_path is None:
             raise ValueError("imported audio path is missing")
         audio_path = Path(job.merged_path)
-        audio_info = validate_audio(audio_path)
-
         job_dir = self.jobs_root / job.id
         job_dir.mkdir(parents=True, exist_ok=True)
+        imported_timings = None
+        import_request = (job.subtitle_quality or {}).get("timing_bundle")
+        if isinstance(import_request, dict):
+            manifest_path = job_dir / "imported-timings.json"
+            fingerprint = str(import_request["fingerprint"])
+            if manifest_path.is_file():
+                imported_timings = load_materialized_timings(manifest_path, fingerprint)
+            else:
+                imported_timings = materialize_bundle_entry(
+                    bundle_path=Path(import_request["bundle_path"]),
+                    entry_id=str(import_request["entry_id"]), fingerprint=fingerprint,
+                    audio_path=audio_path, manifest_path=manifest_path,
+                    input_text=read_document(job.input_path)
+                    if import_request.get("source_origin") == "user_source" else None,
+                )
+        audio_info = validate_audio(audio_path)
         job.output_dir.mkdir(parents=True, exist_ok=True)
+        # The API's initial input_snapshot_path may still point to the external
+        # input (including DOCX). Only our own published text file is a prepared
+        # checkpoint. First import must go through the document reader.
         snapshot_path = job_dir / "input.txt"
-        snapshot = snapshot_document(job.input_path, snapshot_path)
+        try:
+            source_metadata = self.repository.get_source_document_metadata(job.id)
+        except KeyError:
+            source_metadata = {}
+        expected_hashes = {
+            value for value in (job.input_sha256, source_metadata.get("raw_sha256")) if value
+        }
+        if (
+            expected_hashes
+            and not snapshot_path.exists()
+            and job.input_snapshot_path
+            and job.input_snapshot_path != snapshot_path
+        ):
+            legacy_bytes = job.input_snapshot_path.read_bytes()
+            if expected_hashes != {hashlib.sha256(legacy_bytes).hexdigest()}:
+                raise ValueError("subtitle import source snapshot identity mismatch")
+            temporary = snapshot_path.with_suffix(f".{uuid.uuid4().hex}.part")
+            try:
+                temporary.write_bytes(legacy_bytes)
+                atomic_replace(temporary, snapshot_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        # A published input snapshot is the preparation checkpoint. Never read
+        # the mutable external manuscript again after that atomic publication.
+        if snapshot_path.exists() or expected_hashes:
+            snapshot_bytes = snapshot_path.read_bytes()
+            snapshot_hash = hashlib.sha256(snapshot_bytes).hexdigest()
+            if expected_hashes and expected_hashes != {snapshot_hash}:
+                raise ValueError("subtitle import source snapshot identity mismatch")
+            snapshot = SnapshotResult(
+                path=snapshot_path,
+                sha256=snapshot_hash,
+                character_count=len(snapshot_bytes.decode("utf-8")),
+            )
+        else:
+            snapshot = snapshot_document(job.input_path, snapshot_path)
         text = snapshot.path.read_text(encoding="utf-8")
         document = SourceDocument.from_text(
             text,
             language=job.language,
             document_id=f"source_{job.id}",
         )
+        chunks = self.repository.list_chunks(job.id)
+        if len(chunks) > 1:
+            raise ValueError("subtitle import unexpectedly contains multiple chunks")
+        audio_sha256 = self._path_sha256(audio_path)
+        if imported_timings is not None and (
+            imported_timings.get("source_sha256") != snapshot.sha256
+            or imported_timings.get("audio_sha256") != audio_sha256
+        ):
+            raise ValueError("imported timing source/audio identity mismatch")
+        if chunks:
+            if chunks[0].text != document.speech_text:
+                raise ValueError("subtitle import chunk/source identity mismatch")
+            if chunks[0].audio_sha256 and chunks[0].audio_sha256 != audio_sha256:
+                raise ValueError("subtitle import audio identity mismatch")
         boundary_graph = default_language_service.analyze(
             document.speech_text,
             job.language,
@@ -351,9 +423,6 @@ class JobManager:
         )
         write_source_document_snapshot(job_dir / "source-document.json", document)
 
-        chunks = self.repository.list_chunks(job.id)
-        if len(chunks) > 1:
-            raise ValueError("subtitle import unexpectedly contains multiple chunks")
         if chunks:
             chunk = chunks[0]
         else:
@@ -369,33 +438,49 @@ class JobManager:
         chunk.output_path = audio_path
         chunk.byte_size = audio_info.byte_size
         chunk.duration_ms = round(audio_info.duration_seconds * 1000)
-        chunk.audio_sha256 = self._path_sha256(audio_path)
+        chunk.audio_sha256 = audio_sha256
         chunk.request_id = chunk.request_id or "local-subtitle-import"
         chunk.received_bytes = audio_info.byte_size
         chunk.error_code = None
         chunk.error_message = None
         self.repository.save_chunk(chunk)
 
+        if imported_timings is not None:
+            TimingCandidateStore(job_dir / "timing-candidates", {
+                "source_sha256": document.subtitle_sha256,
+                "audio_sha256": audio_sha256, "language": job.language,
+                "audio_duration_ms": chunk.duration_ms,
+            }).save({
+                "provider": "imported_azure_word_boundary", "scope": "job",
+                "timings": imported_timings["timings"], "details": [],
+                "runtime": {"inference_executed": False}, "alignment_identity": None,
+                "provenance": {"source_origin": imported_timings["source_origin"],
+                               "zero_duration_word_runs": imported_timings.get("zero_duration_word_runs", []),
+                               "bundle_fingerprint": imported_timings["fingerprint"],
+                               "acoustic_match_verified": False},
+            })
+
+        # Preparation runs in a thread and may finish after its awaiter was
+        # cancelled. Preserve the latest user intent and terminal diagnostics.
+        job = self.repository.get_job(job.id)
         job.input_snapshot_path = snapshot.path
+        job.subtitle_source_path = snapshot.path
         job.input_sha256 = snapshot.sha256
         job.input_characters = snapshot.character_count
         job.total_chunks = 1
         job.completed_chunks = 1
         job.failed_chunks = 0
         job.merged_path = audio_path
-        job.subtitle_status = SubtitleStatus.PENDING
-        job.error_code = None
-        job.error_message = None
+        if job.desired_state != JobDesiredState.CANCEL_AFTER_CURRENT:
+            job.subtitle_status = SubtitleStatus.PENDING
+            job.error_code = None
+            job.error_message = None
         self.repository.save_job(job)
         return job
 
     async def wait(self, job_id: str) -> Job:
         task = self._tasks.get(job_id)
-        if (
-            task is None
-            and self._recovery_task is not None
-            and not self._recovery_task.done()
-        ):
+        if task is None and self._recovery_task is not None and not self._recovery_task.done():
             # A caller may ask for a queued job while background recovery is
             # still discovering later keyset pages.  Waiting for discovery
             # prevents a false "finished" result before the execution task has
@@ -413,8 +498,7 @@ class JobManager:
         job = self.repository.get_job(job_id)
         if job.mode == TtsMode.BATCH and job.status != JobStatus.QUEUED:
             raise InvalidTransition(
-                "Azure Batch 正在提交或已提交，无法暂停；"
-                "删除任务记录也不会停止 Azure 处理或计费"
+                "Azure Batch 正在提交或已提交，无法暂停；删除任务记录也不会停止 Azure 处理或计费"
             )
         control = self._controls.setdefault(job_id, JobControl())
         control.pause()
@@ -464,12 +548,20 @@ class JobManager:
         job = self.repository.get_job(job_id)
         subtitle_task = self._subtitle_tasks.get(job_id)
         if subtitle_task is not None and not subtitle_task.done():
-            subtitle_task.cancel()
+            job.desired_state = JobDesiredState.CANCEL_AFTER_CURRENT
             job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
             job.error_code = "SUBTITLE_CANCELLED"
             job.error_message = "Subtitle generation was cancelled by the user."
             job.status = JobStatus.COMPLETED if job.merged_path else JobStatus.CANCELLED
+            quality = dict(job.subtitle_quality or {})
+            quality.update(quality_level="cancelled", message=job.error_message)
+            quality["alignment_progress"] = {
+                **(quality.get("alignment_progress") or {}), "stage": "cancelled",
+                "event": "cancelled", "message": job.error_message,
+            }
+            job.subtitle_quality = quality
             self.repository.save_job(job)
+            subtitle_task.cancel()
             return job
         if job.status in {JobStatus.COMPLETED, JobStatus.CANCELLED}:
             return job
@@ -478,8 +570,7 @@ class JobManager:
             JobStatus.PAUSED,
         }:
             raise InvalidTransition(
-                "Azure Batch 正在提交或已提交，无法取消；"
-                "删除任务记录也不会停止 Azure 处理或计费"
+                "Azure Batch 正在提交或已提交，无法取消；删除任务记录也不会停止 Azure 处理或计费"
             )
         control = self._controls.setdefault(job_id, JobControl())
         control.cancel()
@@ -543,14 +634,10 @@ class JobManager:
 
         # Compatibility path for 2.9-era jobs that predate the publication ledger.
         extension = output_extension(job.voice.output_format)
-        destination = job.output_dir / (
-            f"{safe_output_name(job.display_name)}_full{extension}"
-        )
+        destination = job.output_dir / (f"{safe_output_name(job.display_name)}_full{extension}")
         candidates = (
             destination.with_suffix(f"{destination.suffix}.part"),
-            destination.with_name(
-                f".{destination.stem}.part{destination.suffix}"
-            ),
+            destination.with_name(f".{destination.stem}.part{destination.suffix}"),
         )
         prepared = next((path for path in candidates if path.is_file()), None)
         if prepared is None:
@@ -575,11 +662,7 @@ class JobManager:
         job = self.repository.get_job(job_id)
         publications = self.repository.list_artifact_publications(job_id)
         locked = next(
-            (
-                item
-                for item in reversed(publications)
-                if item.get("state") == "destination_locked"
-            ),
+            (item for item in reversed(publications) if item.get("state") == "destination_locked"),
             None,
         )
         if locked is None:
@@ -598,8 +681,7 @@ class JobManager:
             (
                 publication
                 for publication in reversed(publications)
-                if publication["artifact_kind"] == "audio"
-                and publication["state"] == "completed"
+                if publication["artifact_kind"] == "audio" and publication["state"] == "completed"
             ),
             None,
         )
@@ -625,8 +707,7 @@ class JobManager:
             (
                 item
                 for item in reversed(publications)
-                if item["artifact_kind"] == "subtitle"
-                and item["state"] == "completed"
+                if item["artifact_kind"] == "subtitle" and item["state"] == "completed"
             ),
             None,
         )
@@ -746,6 +827,75 @@ class JobManager:
         self.submit(job_id)
         return job
 
+    async def rebuild_subtitles_async(self, job_id: str, **options: bool) -> Job:
+        """Prepare expensive immutable evidence off-loop; accept work on-loop."""
+        if not self._accepting:
+            raise InvalidTransition("job manager is stopping")
+        if self._owner_loop is not None and asyncio.get_running_loop() is not self._owner_loop:
+            if self._owner_loop.is_closed():
+                raise InvalidTransition("job manager event loop is unavailable")
+            accepted = asyncio.run_coroutine_threadsafe(
+                self.rebuild_subtitles_async(job_id, **options),
+                self._owner_loop,
+            )
+            return await asyncio.wrap_future(accepted)
+        existing = self._subtitle_tasks.get(job_id)
+        if existing is not None and not existing.done():
+            return self.repository.get_job(job_id)
+        prepared = await _RECOVERY_IO.run(self._prepare_subtitle_rebuild, job_id, **options)
+        if not self._accepting:
+            raise InvalidTransition("job manager is stopping")
+        return self.rebuild_subtitles(job_id, _prepared=prepared, **options)
+
+    def _prepare_subtitle_rebuild(self, job_id: str, **options: bool) -> _PreparedSubtitleRebuild:
+        job = self.repository.get_job(job_id)
+        if job.merged_path is None or not job.merged_path.is_file():
+            raise InvalidTransition("cannot rebuild subtitles without merged audio")
+        paths = {job.merged_path}
+        if job.input_snapshot_path:
+            paths.add(job.input_snapshot_path)
+        if job.srt_path and job.srt_path.is_file():
+            paths.add(job.srt_path)
+        paths.update(
+            candidate.artifact_path
+            for candidate in self.repository.list_timing_candidates(job.id)
+            if candidate.artifact_path and candidate.artifact_path.is_file()
+        )
+
+        def file_states():
+            return {
+                path: (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                for path in paths
+                for stat in [path.stat()]
+            }
+
+        before = file_states()
+        repair_windows = (
+            self._subtitle_repair_windows(job)
+            if (
+                options.get("low_confidence_only")
+                or classify_subtitle_failure(job) == "mapping_ambiguous"
+            )
+            else ()
+        )
+        timing_identity, runtime_identity = self._subtitle_recovery_identities(job)
+        plan = build_recovery_plan(
+            job,
+            force_local=options.get("force_local", False),
+            clear_cache=options.get("clear_cache", False),
+            low_confidence_only=options.get("low_confidence_only", False) or bool(repair_windows),
+            relayout_only=options.get("relayout_only", False),
+            repair_windows=repair_windows,
+            timing_identity=timing_identity,
+            runtime_identity=runtime_identity,
+        )
+        srt_hash = self._path_sha256(job.srt_path) if job.srt_path in paths else None
+        if file_states() != before:
+            raise InvalidTransition(
+                "recovery input changed during validation; retry with stable files"
+            )
+        return _PreparedSubtitleRebuild(job.revision, plan, srt_hash)
+
     def rebuild_subtitles(
         self,
         job_id: str,
@@ -754,22 +904,29 @@ class JobManager:
         clear_cache: bool = False,
         low_confidence_only: bool = False,
         relayout_only: bool = False,
+        _prepared: _PreparedSubtitleRebuild | None = None,
     ) -> Job:
         existing = self._subtitle_tasks.get(job_id)
         if existing is not None and not existing.done():
             return self.repository.get_job(job_id)
         job = self.repository.get_job(job_id)
+        if _prepared is not None and job.revision != _prepared.revision:
+            raise InvalidTransition(
+                "job changed while preparing subtitle recovery; refresh and retry"
+            )
         if job.merged_path is None or not job.merged_path.exists():
             raise InvalidTransition("cannot rebuild subtitles without merged audio")
         previous_quality = job.subtitle_quality if isinstance(job.subtitle_quality, dict) else {}
         automatic_windowed_repair = classify_subtitle_failure(job) == "mapping_ambiguous"
         repair_windows = (
             self._subtitle_repair_windows(job)
-            if low_confidence_only or automatic_windowed_repair
+            if _prepared is None and (low_confidence_only or automatic_windowed_repair)
             else ()
         )
         effective_low_confidence_only = low_confidence_only or bool(repair_windows)
-        timing_identity, runtime_identity = self._subtitle_recovery_identities(job)
+        timing_identity, runtime_identity = (
+            self._subtitle_recovery_identities(job) if _prepared is None else ("", "")
+        )
         if job.error_code == "ARTIFACT_DESTINATION_LOCKED" or (
             previous_quality.get("failure_class") == "publication_locked"
         ):
@@ -778,15 +935,19 @@ class JobManager:
                 return self._complete_recovered_publications(job.id)
             if int(recovery["destination_locked"]) > 0:
                 return self.repository.get_job(job.id)
-        plan = build_recovery_plan(
-            job,
-            force_local=force_local,
-            clear_cache=clear_cache,
-            low_confidence_only=effective_low_confidence_only,
-            relayout_only=relayout_only,
-            repair_windows=repair_windows,
-            timing_identity=timing_identity,
-            runtime_identity=runtime_identity,
+        plan = (
+            _prepared.plan
+            if _prepared is not None
+            else build_recovery_plan(
+                job,
+                force_local=force_local,
+                clear_cache=clear_cache,
+                low_confidence_only=effective_low_confidence_only,
+                relayout_only=relayout_only,
+                repair_windows=repair_windows,
+                timing_identity=timing_identity,
+                runtime_identity=runtime_identity,
+            )
         )
         if not plan.executable:
             if plan.required_action == "repair_runtime":
@@ -799,31 +960,16 @@ class JobManager:
                     "检测到文稿与音频不一致；请更正文稿或音频后新建仅匹配字幕任务，"
                     "不会重复执行相同输入的对齐。"
                 )
+            if plan.required_action == "refresh_timing_evidence":
+                raise InvalidTransition(
+                    "当前诊断缺少对应的原文和音频范围，无法安全执行局部修复。"
+                    "需要新的时间证据；也可以明确选择完整对齐。"
+                )
             raise InvalidTransition("当前字幕失败没有可安全执行的自动恢复计划。")
-        recovery_path = self.jobs_root / job.id / "subtitle_recovery.json"
-        previous_recovery: dict[str, object] | None = None
-        if recovery_path.is_file():
-            try:
-                payload = json.loads(recovery_path.read_text(encoding="utf-8"))
-                if isinstance(payload, dict):
-                    previous_recovery = payload
-            except (OSError, json.JSONDecodeError):
-                previous_recovery = None
-        persisted_plan = self.repository.get_subtitle_recovery_plan(
-            job.id,
-            plan.fingerprint,
-        )
-        if persisted_plan is not None:
-            previous_recovery = {
-                "plan_fingerprint": persisted_plan["fingerprint"],
-                "outcome": persisted_plan.get("outcome")
-                or persisted_plan.get("status")
-                or "pending",
-            }
-        try:
-            assert_plan_is_new(plan, previous_recovery)
-        except ValueError as exc:
-            raise InvalidTransition(str(exc)) from exc
+        previous_recovery = self._previous_subtitle_recovery(job.id, plan.fingerprint)
+        retry_block = self._subtitle_retry_block(job, plan, previous_recovery)
+        if retry_block:
+            raise InvalidTransition(retry_block)
         self.repository.record_subtitle_recovery_plan(
             job_id=job.id,
             fingerprint=plan.fingerprint,
@@ -832,8 +978,20 @@ class JobManager:
             plan=plan.as_dict(),
             status="running",
         )
-        self._begin_subtitle_recovery_report(job, previous_quality, plan=plan)
+        self._begin_subtitle_recovery_report(job, previous_quality, plan=plan, prepared=_prepared)
+        resuming_unfinished = previous_recovery is not None and previous_recovery.get(
+            "outcome"
+        ) in {
+            "cancelled",
+            "interrupted",
+            "pending",
+            "running",
+        }
+        recovery_execution_id = (
+            previous_quality.get("recovery_execution_id") if resuming_unfinished else None
+        ) or uuid.uuid4().hex
         job.subtitle_requested = True
+        job.desired_state = JobDesiredState.RUN
         job.subtitle_status = SubtitleStatus.GENERATING
         job.subtitle_pipeline_version = SubtitlePipeline.version
         job.subtitle_quality = {
@@ -841,14 +999,18 @@ class JobManager:
                 key: previous_quality[key]
                 for key in (
                     "large_gap_examples",
+                    "mapping_failure",
                     "largest_interpolated_run",
                     "timing_rejected_candidates",
+                    "timing_bundle",
+                    "imported_timing_repair_windows",
                 )
                 if key in previous_quality
             },
             "subtitle_renderer": "fast_reliable",
             "quality_level": "pending",
             "recovery_plan": plan.as_dict(),
+            "recovery_execution_id": recovery_execution_id,
             "alignment_progress": {
                 "stage": "queued",
                 "event": "queued",
@@ -877,6 +1039,42 @@ class JobManager:
             )
         )
         return job
+
+    def _previous_subtitle_recovery(self, job_id: str, fingerprint: str):
+        previous = None
+        recovery_path = self.jobs_root / job_id / "subtitle_recovery.json"
+        try:
+            payload = json.loads(recovery_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                previous = payload
+        except (OSError, json.JSONDecodeError):
+            pass
+        persisted = self.repository.get_subtitle_recovery_plan(job_id, fingerprint)
+        if persisted is not None:
+            previous = {
+                "plan_fingerprint": persisted["fingerprint"],
+                "outcome": persisted.get("outcome") or persisted.get("status") or "pending",
+            }
+        return previous
+
+    @staticmethod
+    def _subtitle_retry_block(job: Job, plan, previous) -> str | None:
+        try:
+            assert_plan_is_new(plan, previous)
+        except ValueError:
+            quality = job.subtitle_quality if isinstance(job.subtitle_quality, dict) else {}
+            scoped = quality.get("scoped_repair")
+            action = scoped.get("required_action") if isinstance(scoped, dict) else None
+            message = "相同条件的字幕修复已失败，已停止重复执行。"
+            if isinstance(action, str) and action.strip():
+                return message + action.strip()
+            return message + "请查看上次错误并核对对应音频和原稿；仅凭对齐失败不能确定文稿错误。"
+        return None
+
+    async def preview_subtitle_recovery_async(
+        self, job_id: str, **options: bool
+    ) -> dict[str, object]:
+        return await _RECOVERY_IO.run(self.preview_subtitle_recovery, job_id, **options)
 
     def preview_subtitle_recovery(
         self,
@@ -937,9 +1135,13 @@ class JobManager:
             scope = "重新执行本地 timing 对齐"
         else:
             scope = "复用现有可信证据，从首次失败阶段继续"
+        retry_block = self._subtitle_retry_block(
+            job, plan, self._previous_subtitle_recovery(job.id, plan.fingerprint),
+        ) if plan.executable else None
         return {
             **plan.as_dict(),
-            "estimated_scope": scope,
+            "executable": plan.executable and not bool(retry_block),
+            "estimated_scope": retry_block or scope,
             "retry_sequences": sequences,
         }
 
@@ -1054,16 +1256,12 @@ class JobManager:
                 idle_wait.cancel()
                 await asyncio.gather(idle_wait, return_exceptions=True)
         synthesis_tasks = [task for task in self._tasks.values() if not task.done()]
-        synthesis_tasks.extend(
-            task for task in self._pause_tasks.values() if not task.done()
-        )
+        synthesis_tasks.extend(task for task in self._pause_tasks.values() if not task.done())
         for task in synthesis_tasks:
             task.cancel()
         if synthesis_tasks:
             await asyncio.gather(*synthesis_tasks, return_exceptions=True)
-        subtitle_tasks = [
-            task for task in self._subtitle_tasks.values() if not task.done()
-        ]
+        subtitle_tasks = [task for task in self._subtitle_tasks.values() if not task.done()]
         if subtitle_tasks:
             done, pending = await asyncio.wait(
                 subtitle_tasks,
@@ -1112,7 +1310,8 @@ class JobManager:
                 result.status == JobStatus.COMPLETED
                 and result.merged_path is not None
                 and result.subtitle_requested
-                and result.subtitle_status in {
+                and result.subtitle_status
+                in {
                     SubtitleStatus.PENDING,
                     SubtitleStatus.GENERATING,
                 }
@@ -1122,9 +1321,7 @@ class JobManager:
                 self.repository.update_job_command_state,
                 job_id,
                 queue_reason=(
-                    "completed"
-                    if result.status == JobStatus.COMPLETED
-                    else result.status.value
+                    "completed" if result.status == JobStatus.COMPLETED else result.status.value
                 ),
                 waiting_gate="",
                 position_hint=0,
@@ -1133,9 +1330,7 @@ class JobManager:
                 remote_stage=(
                     "completed" if result.status == JobStatus.COMPLETED else result.status.value
                 ),
-                artifact_stage=(
-                    "published" if result.status == JobStatus.COMPLETED else "pending"
-                ),
+                artifact_stage=("published" if result.status == JobStatus.COMPLETED else "pending"),
             )
             return result
         except JobCancelled:
@@ -1300,12 +1495,13 @@ class JobManager:
         self,
         job_id: str,
         *,
-        force_local: bool = False,
-        clear_cache: bool = False,
-        low_confidence_only: bool = False,
-        relayout_only: bool = False,
+        force_local: bool | None = None,
+        clear_cache: bool | None = None,
+        low_confidence_only: bool | None = None,
+        relayout_only: bool | None = None,
     ) -> Job:
         job = await self.database_executor.run(self.repository.get_job, job_id)
+        operation_started = time.monotonic()
         subtitle_attempt_id: str | None = None
         try:
             assert job.merged_path is not None
@@ -1316,6 +1512,29 @@ class JobManager:
             )
             if not isinstance(recovery_plan, dict):
                 recovery_plan = {}
+            imported_bundle = (job.subtitle_quality or {}).get("timing_bundle")
+            # None means continuation: replay the persisted intent instead of
+            # replacing it with call-site defaults after a process restart.
+            if force_local is None:
+                force_local = bool(
+                    recovery_plan.get(
+                        "force_local", job.account_id == "local-subtitle" and not imported_bundle,
+                    )
+                )
+            if clear_cache is None:
+                clear_cache = bool(recovery_plan.get("clear_cache", False))
+            if low_confidence_only is None:
+                low_confidence_only = bool(recovery_plan.get("low_confidence_only", False))
+            if relayout_only is None:
+                relayout_only = bool(recovery_plan.get("relayout_only", bool(imported_bundle)))
+            if clear_cache and not (job.subtitle_quality or {}).get("recovery_execution_id"):
+                # Old in-flight plans receive an execution identity before any
+                # destructive stage. It survives restart independently of attempt ID.
+                job.subtitle_quality = {
+                    **(job.subtitle_quality or {}),
+                    "recovery_execution_id": uuid.uuid4().hex,
+                }
+                await self.database_executor.run(self.repository.save_job, job)
             provider = (
                 "local_forced_alignment"
                 if force_local
@@ -1330,16 +1549,13 @@ class JobManager:
                 pipeline_version=SubtitlePipeline.version,
                 provider=provider,
                 timing_hash=str(recovery_plan.get("timing_hash") or "") or None,
-                target_scope=(
-                    "low_confidence_windows" if low_confidence_only else "job"
-                ),
+                target_scope=("low_confidence_windows" if low_confidence_only else "job"),
                 mapping_strategy=str(
                     recovery_plan.get("mapping_strategy")
                     or ("reuse_timing" if relayout_only else "chunk_window_mapping_v2")
                 ),
                 layout_strategy=str(
-                    recovery_plan.get("layout_strategy")
-                    or "language_aware_layout_v2"
+                    recovery_plan.get("layout_strategy") or "language_aware_layout_v2"
                 ),
                 plan_fingerprint=str(recovery_plan.get("fingerprint") or "") or None,
             )
@@ -1370,13 +1586,12 @@ class JobManager:
             def on_alignment_progress(event: dict[str, object]) -> None:
                 nonlocal last_progress_save
                 now = time.monotonic()
-                if (
-                    event.get("event") == "heartbeat"
-                    and now - last_progress_save < 2.0
-                ):
+                if event.get("event") == "heartbeat" and now - last_progress_save < 2.0:
                     return
                 last_progress_save = now
                 current = self.repository.get_job(job_id)
+                if current.desired_state == JobDesiredState.CANCEL_AFTER_CURRENT:
+                    return
                 quality = dict(current.subtitle_quality or {})
                 quality["subtitle_renderer"] = "fast_reliable"
                 quality["quality_level"] = quality.get("quality_level") or "pending"
@@ -1388,21 +1603,20 @@ class JobManager:
                 current.subtitle_status = SubtitleStatus.GENERATING
                 self.repository.save_job(current)
 
-            async with subtitle_worker_slot(on_alignment_progress):
-                result = await self.subtitle_service.generate(
-                    job=job,
-                    chunks=chunks,
-                    merged_path=job.merged_path,
-                    srt_path=srt_path,
-                    azure_word_paths=word_paths,
-                    force_local=force_local,
-                    clear_cache=clear_cache,
-                    low_confidence_only=low_confidence_only,
-                    retry_sequences=retry_sequences,
-                    repair_windows=repair_windows,
-                    relayout_only=relayout_only,
-                    progress_callback=on_alignment_progress,
-                )
+            result = await self.subtitle_service.generate(
+                job=job,
+                chunks=chunks,
+                merged_path=job.merged_path,
+                srt_path=srt_path,
+                azure_word_paths=word_paths,
+                force_local=force_local,
+                clear_cache=clear_cache,
+                low_confidence_only=low_confidence_only,
+                retry_sequences=retry_sequences,
+                repair_windows=repair_windows,
+                relayout_only=relayout_only,
+                progress_callback=on_alignment_progress,
+            )
             current = self.repository.get_job(job_id)
             self._record_timing_candidates(current, result.quality)
             current.srt_path = result.srt_path
@@ -1410,7 +1624,9 @@ class JobManager:
             current.subtitle_status = SubtitleStatus.COMPLETED
             current.subtitle_pipeline_version = SubtitlePipeline.version
             current.subtitle_timing_source = result.source
-            current.subtitle_quality = result.quality
+            current.subtitle_quality = {
+                **result.quality, **({"timing_bundle": imported_bundle} if imported_bundle else {}),
+            }
             current.error_code = None
             current.error_message = None
             current.zip_path = None
@@ -1430,14 +1646,34 @@ class JobManager:
             return current
         except asyncio.CancelledError:
             cancelled = self.repository.get_job(job_id)
-            cancelled.error_code = "SUBTITLE_CANCELLED"
-            cancelled.error_message = "Subtitle generation was cancelled by the user."
-            cancelled.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+            user_cancelled = cancelled.desired_state == JobDesiredState.CANCEL_AFTER_CURRENT
+            resuming = not user_cancelled and self._lifecycle == "stopping"
+            outcome = "cancelled" if user_cancelled else "interrupted"
+            cancelled.error_code = (
+                "SUBTITLE_CANCELLED" if user_cancelled else "SUBTITLE_INTERRUPTED"
+            )
+            cancelled.error_message = (
+                "Subtitle generation was cancelled by the user." if user_cancelled else
+                "本地服务已停止，字幕处理已中断；下次启动将继续。" if resuming else
+                "字幕处理意外中断；已保留音频和恢复记录，请点击修复字幕继续。"
+            )
+            cancelled.subtitle_status = (
+                SubtitleStatus.PENDING if resuming else SubtitleStatus.NEEDS_REPAIR
+            )
             cancelled.subtitle_pipeline_version = SubtitlePipeline.version
             cancelled.subtitle_timing_source = None
             quality = dict(cancelled.subtitle_quality or {})
-            quality["quality_level"] = "cancelled"
-            quality["message"] = "subtitle generation cancelled; audio artifact is still available"
+            quality["quality_level"] = outcome
+            quality["message"] = cancelled.error_message
+            progress = dict(quality.get("alignment_progress") or {})
+            quality["subtitle_execution"] = {
+                **(progress.get("subtitle_execution") or quality.get("subtitle_execution") or {}),
+                "elapsed_seconds": round(time.monotonic() - operation_started, 3),
+            }
+            quality["alignment_progress"] = {
+                **progress, "stage": outcome, "event": outcome,
+                "message": cancelled.error_message, "updated_at": datetime.now(UTC).isoformat(),
+            }
             cancelled.subtitle_quality = quality
             if not cancelled.merged_path:
                 if cancelled.status != JobStatus.CANCELLING:
@@ -1449,16 +1685,25 @@ class JobManager:
                     cancelled.transition(JobStatus.CANCELLED)
                 except InvalidTransition:
                     cancelled.status = JobStatus.CANCELLED
-            self.repository.save_job(cancelled)
+            self.repository.save_job(cancelled, command_state={
+                "queue_reason": "service_stopping" if resuming else outcome,
+                "current_stage": outcome,
+                "waiting_gate": None,
+            })
             if subtitle_attempt_id is not None:
                 await self.database_executor.run(
                     self.repository.finish_subtitle_attempt,
                     subtitle_attempt_id,
-                    outcome="cancelled",
-                    failure_class="cancelled",
-                    error_code="SUBTITLE_CANCELLED",
-                    evidence={"message": "cancelled by user"},
+                    outcome=outcome,
+                    failure_class=outcome,
+                    error_code=cancelled.error_code,
+                    evidence={"message": cancelled.error_message},
                 )
+            self._finish_subtitle_recovery_report(
+                cancelled,
+                outcome=outcome,
+                validation=quality,
+            )
             return cancelled
         except Exception as exc:
             failed = self.repository.get_job(job_id)
@@ -1469,9 +1714,7 @@ class JobManager:
                 for item in publications
             )
             failed.error_code = (
-                "ARTIFACT_DESTINATION_LOCKED"
-                if publication_locked
-                else "SUBTITLE_ALIGN_FAILED"
+                "ARTIFACT_DESTINATION_LOCKED" if publication_locked else "SUBTITLE_ALIGN_FAILED"
             )
             failed.error_message = (
                 f"{type(exc).__name__}: {exc}. 已保留验证通过的字幕临时文件；"
@@ -1481,10 +1724,35 @@ class JobManager:
             )[:500]
             failed.subtitle_status = SubtitleStatus.NEEDS_REPAIR
             failed.subtitle_pipeline_version = SubtitlePipeline.version
+            interrupted_intent = dict(failed.subtitle_quality or {})
             apply_subtitle_failure_diagnostics(
                 failed,
                 diagnostics_for_subtitle_error(self.subtitle_service, exc),
             )
+            failed.subtitle_quality = dict(failed.subtitle_quality or {})
+            execution = dict(failed.subtitle_quality.get("subtitle_execution") or {})
+            execution.setdefault("elapsed_seconds", round(time.monotonic() - operation_started, 3))
+            failed.subtitle_quality["subtitle_execution"] = execution
+            repair_state = (failed.subtitle_quality or {}).get("scoped_repair")
+            storage_interrupted = (
+                isinstance(repair_state, dict)
+                and repair_state.get("failure_class") == "storage_unavailable"
+                and repair_state.get("resumable") is True
+            )
+            if storage_interrupted:
+                failed.error_code = "SUBTITLE_STORAGE_UNAVAILABLE"
+                failed.error_message = (
+                    "字幕修复存储暂不可用；请检查磁盘空间和目录权限，恢复后重试原计划。"
+                    "已完成音频和字幕仍保留。" + str(failed.error_message or "")
+                )[:500]
+                failed.subtitle_quality = {
+                    **{key: interrupted_intent[key] for key in (
+                        "large_gap_examples", "recovery_plan", "recovery_execution_id",
+                    ) if key in interrupted_intent},
+                    **(failed.subtitle_quality or {}),
+                    "failure_class": "storage_unavailable",
+                    "recovery_action": "retry_after_storage_available",
+                }
             if publication_locked:
                 quality = dict(failed.subtitle_quality or {})
                 quality.update(
@@ -1503,25 +1771,21 @@ class JobManager:
                 await self.database_executor.run(
                     self.repository.finish_subtitle_attempt,
                     subtitle_attempt_id,
-                    outcome="failed",
+                    outcome="interrupted" if storage_interrupted else "failed",
                     failure_class=classify_subtitle_failure(failed),
                     error_code=failed.error_code,
                     evidence={
                         "message": failed.error_message,
-                        "failure_stage": (failed.subtitle_quality or {}).get(
-                            "failure_stage"
+                        "failure_stage": (failed.subtitle_quality or {}).get("failure_stage"),
+                        "first_failure": (failed.subtitle_quality or {}).get("first_failure"),
+                        "timing_rejected_candidates": (failed.subtitle_quality or {}).get(
+                            "timing_rejected_candidates"
                         ),
-                        "first_failure": (failed.subtitle_quality or {}).get(
-                            "first_failure"
-                        ),
-                        "timing_rejected_candidates": (
-                            failed.subtitle_quality or {}
-                        ).get("timing_rejected_candidates"),
                     },
                 )
             self._finish_subtitle_recovery_report(
                 failed,
-                outcome="failed",
+                outcome="interrupted" if storage_interrupted else "failed",
                 validation=failed.subtitle_quality or {},
             )
             return failed
@@ -1532,6 +1796,7 @@ class JobManager:
         previous_quality: dict[str, object],
         *,
         plan: SubtitleRecoveryPlan | None = None,
+        prepared: _PreparedSubtitleRebuild | None = None,
     ) -> None:
         job_dir = self.jobs_root / job.id
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -1555,7 +1820,9 @@ class JobManager:
                 "diagnostic_path": previous_quality.get("diagnostic_path"),
                 "srt_path": str(existing_srt) if existing_srt else None,
                 "srt_sha256": (
-                    self._path_sha256(existing_srt)
+                    prepared.existing_srt_sha256
+                    if prepared is not None
+                    else self._path_sha256(existing_srt)
                     if existing_srt is not None and existing_srt.is_file()
                     else None
                 ),
@@ -1615,9 +1882,7 @@ class JobManager:
                 "usage_delta": {
                     "event_count": int(usage_after["event_count"])
                     - int(usage_before.get("event_count") or 0),
-                    "azure_billable_characters": int(
-                        usage_after["azure_billable_characters"]
-                    )
+                    "azure_billable_characters": int(usage_after["azure_billable_characters"])
                     - int(usage_before.get("azure_billable_characters") or 0),
                 },
             }
@@ -1636,9 +1901,7 @@ class JobManager:
             events = []
         return {
             "event_count": len(events),
-            "azure_billable_characters": sum(
-                int(event.azure_billable_chars) for event in events
-            ),
+            "azure_billable_characters": sum(int(event.azure_billable_chars) for event in events),
         }
 
     @staticmethod
@@ -1676,9 +1939,7 @@ class JobManager:
             if not provider:
                 continue
             reasons = [
-                str(reason)
-                for reason in candidate.get("reasons", ())
-                if str(reason).strip()
+                str(reason) for reason in candidate.get("reasons", ()) if str(reason).strip()
             ]
             rejected_reason = "; ".join(reasons) if reasons else None
             scope = str(candidate.get("scope") or "job")
@@ -1701,9 +1962,7 @@ class JobManager:
                 scope=scope,
                 anchor_count=int(candidate.get("anchor_count") or 0),
                 max_anchor_chars=int(candidate.get("max_anchor_chars") or 0),
-                max_anchor_seconds=(
-                    float(candidate.get("max_anchor_duration_ms") or 0) / 1_000.0
-                ),
+                max_anchor_seconds=(float(candidate.get("max_anchor_duration_ms") or 0) / 1_000.0),
                 rejected_reason=rejected_reason,
                 quality=dict(candidate),
                 candidate_id=f"timing_candidate_{job.id}_{stable_hash}",

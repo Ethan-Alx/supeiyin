@@ -11,12 +11,24 @@ from supeiyin.domain.models import (
     TtsMode,
     VoiceSettings,
 )
+from supeiyin.subtitles.pipeline import RawTiming, TimingMappingError, map_timings, source_atoms
 from supeiyin.subtitles.recovery import (
     assert_plan_is_new,
     build_recovery_plan,
     classify_subtitle_failure,
     derive_repair_windows,
 )
+
+
+@pytest.mark.parametrize("failure", ["layout_boundary", "storage_unavailable",
+                                      "publication_locked", "runtime_unavailable"])
+def test_structured_failure_drives_recovery_even_with_legacy_error_message(tmp_path, failure):
+    job = make_job(tmp_path)
+    job.subtitle_quality = {"failure_class": failure,
+                            "timing_trust": {"level": "trusted"}}
+    assert classify_subtitle_failure(job) == failure
+    if failure == "layout_boundary":
+        assert build_recovery_plan(job).relayout_only is True
 
 
 def make_job(tmp_path: Path) -> Job:
@@ -76,6 +88,37 @@ def test_completed_recovery_plan_can_be_run_again_for_manual_republish(
     )
 
 
+@pytest.mark.parametrize("outcome", ["cancelled", "interrupted", "pending", "running"])
+def test_unfinished_recovery_is_not_a_deterministic_failure(tmp_path, outcome):
+    plan = build_recovery_plan(make_job(tmp_path), force_local=True)
+    assert_plan_is_new(plan, {"plan_fingerprint": plan.fingerprint, "outcome": outcome})
+
+
+def test_gap_recovery_keeps_audio_context_and_source_context_paired():
+    source = "alpha ZZZ omega"
+    with pytest.raises(TimingMappingError) as caught:
+        map_timings(
+            source_atoms(source, "en"),
+            [RawTiming("alpha", 0, 1000), RawTiming("omega", 1000, 2000)],
+            audio_duration_ms=2000,
+            minimum_confidence=0.7,
+        )
+    windows = derive_repair_windows(
+        {"mapping_failure": caught.value.diagnostics},
+        source_length=len(source),
+        audio_duration_ms=2000,
+    )
+    assert windows == (
+        {
+            "sequence": 1,
+            "audio_start_ms": 0,
+            "audio_end_ms": 2000,
+            "source_start": 0,
+            "source_end": len(source),
+        },
+    )
+
+
 def test_srt_validation_failure_is_not_misclassified_as_file_lock(tmp_path: Path) -> None:
     job = make_job(tmp_path)
     job.error_code = "SUBTITLE_ALIGN_FAILED"
@@ -100,7 +143,7 @@ def test_layout_failure_with_trusted_timing_automatically_relayouts_only(
     assert plan.changed_dimensions == ("layout_strategy",)
 
 
-def test_source_audio_mismatch_requires_changed_input_instead_of_retry(
+def test_unverified_mismatch_requires_distinct_alignment_instead_of_blocking(
     tmp_path: Path,
 ) -> None:
     job = make_job(tmp_path)
@@ -108,9 +151,10 @@ def test_source_audio_mismatch_requires_changed_input_instead_of_retry(
 
     plan = build_recovery_plan(job)
 
-    assert plan.executable is False
-    assert plan.required_action == "replace_source_or_audio"
-    assert plan.changed_dimensions == ()
+    assert plan.executable is True
+    assert plan.required_action == ""
+    assert plan.force_local is True
+    assert "provider" in plan.changed_dimensions
 
 
 def test_runtime_failure_requires_runtime_repair_before_alignment_retry(
@@ -224,7 +268,11 @@ def test_recovery_fingerprint_tracks_timing_and_runtime_identity(tmp_path: Path)
     assert second.fingerprint != third.fingerprint
 
 
-def test_repair_windows_use_spoken_context_and_merge_overlaps() -> None:
+@pytest.mark.parametrize("legacy_mapping", [False, True])
+@pytest.mark.parametrize("earlier_source", [False, True])
+def test_repair_windows_use_spoken_context_and_merge_overlaps(
+    legacy_mapping, earlier_source,
+) -> None:
     windows = derive_repair_windows(
         {
             "large_gap_examples": [
@@ -243,10 +291,12 @@ def test_repair_windows_use_spoken_context_and_merge_overlaps() -> None:
                     "end_ms": 34_000,
                     "context_start_ms": 27_000,
                     "context_end_ms": 36_000,
-                    "source_start": 170,
+                    "source_start": 90 if earlier_source else 170,
                     "source_end": 250,
                 },
-            ]
+            ],
+            "mapping_failure": {"repair_window": {"source_start": 100, "source_end": 180}}
+            if legacy_mapping else {},
         },
         audio_duration_ms=50_000,
         source_length=300,
@@ -255,9 +305,9 @@ def test_repair_windows_use_spoken_context_and_merge_overlaps() -> None:
     assert windows == (
         {
             "sequence": 2,
-            "audio_start_ms": 8_000,
-            "audio_end_ms": 46_000,
-            "source_start": 100,
+            "audio_start_ms": 18_000,
+            "audio_end_ms": 36_000,
+            "source_start": 90 if earlier_source else 100,
             "source_end": 250,
         },
     )
@@ -274,7 +324,7 @@ def test_legacy_gap_evidence_without_source_spans_is_not_guessed() -> None:
     )
 
 
-def test_mapping_failure_evidence_creates_a_bounded_local_repair_window() -> None:
+def test_unpaired_legacy_mapping_window_does_not_guess_audio_context() -> None:
     windows = derive_repair_windows(
         {
             "mapping_failure": {
@@ -292,12 +342,4 @@ def test_mapping_failure_evidence_creates_a_bounded_local_repair_window() -> Non
         source_length=12_000,
     )
 
-    assert windows == (
-        {
-            "sequence": 1,
-            "audio_start_ms": 30_000,
-            "audio_end_ms": 50_000,
-            "source_start": 3000,
-            "source_end": 3978,
-        },
-    )
+    assert windows == ()

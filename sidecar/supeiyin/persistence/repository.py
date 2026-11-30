@@ -1192,17 +1192,34 @@ class Repository:
         job_id: str,
         *,
         limit: int = 200,
+        stage: str | None = None,
+        status: str | None = None,
+        recovery_identity: str | None = None,
     ) -> list[JobStageAttempt]:
+        predicates = ["job_id = ?"]
+        parameters: list[object] = [job_id]
+        for column, value in (("stage", stage), ("status", status)):
+            if value is not None:
+                predicates.append(f"{column} = ?")
+                parameters.append(value)
+        if recovery_identity is not None:
+            predicates.append("json_extract(safe_details_json, '$.recovery_identity') = ?")
+            parameters.append(recovery_identity)
+        # Receipt lookup must not depend on the first page of unrelated history.
+        order = "started_at DESC, id DESC" if recovery_identity else (
+            "started_at ASC, stage ASC, attempt ASC, id ASC"
+        )
+        parameters.append(max(1, min(int(limit), 1_000)))
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT *
                 FROM job_stage_attempts
-                WHERE job_id = ?
-                ORDER BY started_at ASC, stage ASC, attempt ASC, id ASC
+                WHERE {' AND '.join(predicates)}
+                ORDER BY {order}
                 LIMIT ?
                 """,
-                (job_id, max(1, min(int(limit), 1_000))),
+                parameters,
             ).fetchall()
         return [self._stage_attempt_from_row(row) for row in rows]
 
@@ -4098,12 +4115,17 @@ class Repository:
         with self._write_lock, self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             previous_row = connection.execute(
-                "SELECT status FROM jobs WHERE id = ?",
+                "SELECT status, revision FROM jobs WHERE id = ?",
                 (job.id,),
             ).fetchone()
             if previous_row is None:
                 raise KeyError(job.id)
             previous_status = JobStatus(str(previous_row["status"]))
+            if expected_revision is None:
+                # Metadata/progress saves are observable too. They must never
+                # reuse or roll back a revision already delivered to clients.
+                job.revision = max(job.revision, int(previous_row["revision"]) + 1)
+                job.updated_at = datetime.now(UTC)
             self._update_job_in_connection(
                 connection,
                 job,
@@ -4368,11 +4390,12 @@ class Repository:
                     job_id,
                 ),
             ).fetchone()
-            cursor = connection.execute(
+            connection.execute(
                 """
                 UPDATE jobs SET total_chunks = ?, completed_chunks = ?,
-                    failed_chunks = ?, updated_at = ?
+                    failed_chunks = ?, updated_at = ?, revision = revision + 1
                 WHERE id = ?
+                  AND (total_chunks, completed_chunks, failed_chunks) != (?, ?, ?)
                 """,
                 (
                     counts["total"],
@@ -4380,13 +4403,15 @@ class Repository:
                     counts["failed"] or 0,
                     datetime.now(UTC).isoformat(),
                     job_id,
+                    counts["total"],
+                    counts["completed"] or 0,
+                    counts["failed"] or 0,
                 ),
             )
-            if cursor.rowcount != 1:
-                raise KeyError(job_id)
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is not None:
-                self._upsert_artifacts_for_job(connection, self._job_from_row(row))
+            if row is None:
+                raise KeyError(job_id)
+            self._upsert_artifacts_for_job(connection, self._job_from_row(row))
 
     def reset_failed_chunks(self, job_id: str) -> None:
         with self._write_lock, self._connect() as connection:
@@ -4424,8 +4449,9 @@ class Repository:
             connection.execute(
                 """
                 UPDATE jobs
-                SET status = ?, desired_state = ?, updated_at = ?
-                WHERE status = ? OR desired_state = ?
+                SET status = ?, desired_state = ?, updated_at = ?, revision = revision + 1
+                WHERE (status = ? OR desired_state = ?)
+                    AND (status != 'cancelled' OR desired_state != 'cancel_after_current')
                 """,
                 (
                     JobStatus.CANCELLED.value,
@@ -4438,8 +4464,10 @@ class Repository:
             connection.execute(
                 """
                 UPDATE jobs
-                SET status = ?, desired_state = ?, updated_at = ?
-                WHERE status = ? OR desired_state = ?
+                SET status = ?, desired_state = ?, updated_at = ?, revision = revision + 1
+                WHERE (status = ? OR desired_state = ?)
+                    AND status != 'cancelled'
+                    AND (status != 'paused' OR desired_state != 'pause_after_current')
                 """,
                 (
                     JobStatus.PAUSED.value,
@@ -4452,7 +4480,8 @@ class Repository:
             connection.execute(
                 """
                 UPDATE jobs
-                SET status = ?, subtitle_status = ?, desired_state = ?, updated_at = ?
+                SET status = ?, subtitle_status = ?, desired_state = ?, updated_at = ?,
+                    revision = revision + 1
                 WHERE status = ? AND merged_path IS NOT NULL
                 """,
                 (
@@ -4465,13 +4494,14 @@ class Repository:
             )
             placeholders = ",".join("?" for _ in resumable_states)
             connection.execute(
-                f"UPDATE jobs SET status = ?, updated_at = ? WHERE status IN ({placeholders})",
+                "UPDATE jobs SET status = ?, updated_at = ?, revision = revision + 1 "
+                f"WHERE status IN ({placeholders})",
                 (JobStatus.QUEUED.value, now, *resumable_states),
             )
             connection.execute(
                 """
                 UPDATE audio_artifacts
-                SET status = (
+                SET revision = revision + 1, status = (
                         SELECT CASE
                             WHEN jobs.merged_path IS NOT NULL THEN 'completed'
                             WHEN jobs.status = 'recoverable_failed' THEN 'recoverable_failed'
@@ -4492,7 +4522,7 @@ class Repository:
             connection.execute(
                 """
                 UPDATE subtitle_artifacts
-                SET status = (
+                SET revision = revision + 1, status = (
                         SELECT subtitle_status
                         FROM jobs
                         WHERE jobs.id = subtitle_artifacts.job_id
@@ -4502,13 +4532,25 @@ class Repository:
                 """,
                 (now, now),
             )
+            connection.execute(
+                """
+                UPDATE user_intents
+                SET desired_state = (SELECT desired_state FROM jobs WHERE id = user_intents.job_id),
+                    revision = revision + 1, updated_at = ?
+                WHERE job_id IN (SELECT id FROM jobs WHERE updated_at = ?)
+                    AND desired_state != (
+                        SELECT desired_state FROM jobs WHERE id = user_intents.job_id
+                    )
+                """,
+                (now, now),
+            )
 
     def mark_active_jobs_interrupted(self) -> int:
         """Persist a restart-safe boundary before the process exits."""
         active_states = tuple(
             state.value
             for state in _RECOVERABLE_JOB_STATES
-            if state not in {JobStatus.PAUSING, JobStatus.CANCELLING}
+            if state not in {JobStatus.PAUSING, JobStatus.CANCELLING, JobStatus.INTERRUPTED}
         )
         now = datetime.now(UTC).isoformat()
         placeholders = ",".join("?" for _ in active_states)
@@ -4522,7 +4564,7 @@ class Repository:
                 f"""
                 UPDATE jobs
                 SET status = ?, error_code = ?,
-                    error_message = ?, updated_at = ?
+                    error_message = ?, updated_at = ?, revision = revision + 1
                 WHERE status IN ({placeholders})
                 """,
                 (

@@ -39,7 +39,6 @@ from supeiyin.media.downloader import BatchDownloader, default_batch_downloader
 from supeiyin.media.publisher import ArtifactPublisher
 from supeiyin.persistence.executor import DatabaseExecutor, shared_database_executor
 from supeiyin.persistence.repository import Repository
-from supeiyin.subtitles.concurrency import subtitle_worker_slot
 from supeiyin.subtitles.failure import (
     apply_subtitle_failure_diagnostics,
     diagnostics_for_subtitle_error,
@@ -190,9 +189,7 @@ class BatchJobRunner:
                 self._ensure_ffmpeg_path()
             await self._offload(self._mark_running, job)
             chunks = await self._offload(self.repository.list_chunks, job.id)
-            pending_chunks = [
-                chunk for chunk in chunks if chunk.status != ChunkStatus.COMPLETED
-            ]
+            pending_chunks = [chunk for chunk in chunks if chunk.status != ChunkStatus.COMPLETED]
             input_sequences = self._read_batch_input_map(job)
             chunks_by_sequence = {chunk.sequence: chunk for chunk in chunks}
             if input_sequences is None:
@@ -234,9 +231,7 @@ class BatchJobRunner:
                 job.batch_synthesis_id,
             )
             operation_attempt = (
-                int(remote_operation.get("attempt", 0) or 0) + 1
-                if remote_operation
-                else 1
+                int(remote_operation.get("attempt", 0) or 0) + 1 if remote_operation else 1
             )
             await self._offload(
                 self.repository.record_batch_remote_operation,
@@ -335,9 +330,9 @@ class BatchJobRunner:
                 except BatchRemoteConflictError as exc:
                     job.transition(JobStatus.FAILED)
                     job.error_code = exc.code
-                    job.error_message = (
-                        f"{exc}. 已停止提交，避免覆盖已有 Azure Batch 任务。"
-                    )[:500]
+                    job.error_message = (f"{exc}. 已停止提交，避免覆盖已有 Azure Batch 任务。")[
+                        :500
+                    ]
                     await self._offload(
                         self.repository.record_batch_remote_operation,
                         job_id=job.id,
@@ -478,21 +473,6 @@ class BatchJobRunner:
                         )
                         await self._offload(self.repository.save_job, job)
                         return job
-                await self._offload(
-                    self.repository.record_usage_event,
-                    account_id=job.account_id,
-                    job_id=job.id,
-                    scope="batch-submitted",
-                    text="".join(chunk.text for chunk in input_chunks),
-                    mode=job.mode,
-                    region=job.region,
-                    voice_name=job.voice.short_name,
-                    charge_basis="submitted",
-                    logical_operation_id=(
-                        f"{job.id}:batch:{job.batch_synthesis_id}"
-                    ),
-                    physical_attempt_id=f"batch:{job.batch_synthesis_id}",
-                )
                 job.batch_submitted = True
                 await self._offload(
                     self.repository.record_batch_remote_operation,
@@ -520,6 +500,22 @@ class BatchJobRunner:
                     current_stage="batch_polling",
                     remote_stage="polling",
                 )
+            # Both a confirmed PUT and GET adoption refer to the same remote
+            # operation. Reconcile its ledger entry on every resume; the remote
+            # ID makes this idempotent even after a crash between these writes.
+            await self._offload(
+                self.repository.record_usage_event,
+                account_id=job.account_id,
+                job_id=job.id,
+                scope="batch-submitted",
+                text="".join(chunk.text for chunk in input_chunks),
+                mode=job.mode,
+                region=job.region,
+                voice_name=job.voice.short_name,
+                charge_basis="submitted",
+                logical_operation_id=f"{job.id}:batch:{job.batch_synthesis_id}",
+                physical_attempt_id=f"batch:{job.batch_synthesis_id}",
+            )
             try:
                 result = await batch.wait_for_result(job.batch_synthesis_id)
             except TimeoutError as exc:
@@ -657,9 +653,7 @@ class BatchJobRunner:
                     job_id=job.id,
                     scope="batch-submitted",
                     provider_reported_chars=result.provider_reported_chars,
-                    logical_operation_id=(
-                        f"{job.id}:batch:{job.batch_synthesis_id}"
-                    ),
+                    logical_operation_id=(f"{job.id}:batch:{job.batch_synthesis_id}"),
                 )
             job.transition(JobStatus.DOWNLOADING)
             await self._offload(
@@ -679,9 +673,10 @@ class BatchJobRunner:
             async with self.connection_budget.lease(8) as granted_connections:
                 try:
                     download_kwargs: dict[str, object] = {"max_connections": granted_connections}
-                    if "resume_manifest_path" in inspect.signature(
-                        self.downloader.download
-                    ).parameters:
+                    if (
+                        "resume_manifest_path"
+                        in inspect.signature(self.downloader.download).parameters
+                    ):
                         download_kwargs["resume_manifest_path"] = resume_manifest
                     download = await self.downloader.download(
                         result.result_url,
@@ -747,9 +742,7 @@ class BatchJobRunner:
             )
             if not results_complete:
                 missing = [
-                    str(chunk.sequence)
-                    for chunk in chunks
-                    if chunk.status != ChunkStatus.COMPLETED
+                    str(chunk.sequence) for chunk in chunks if chunk.status != ChunkStatus.COMPLETED
                 ]
                 job.transition(JobStatus.RECOVERABLE_FAILED)
                 job.error_code = "INCOMPLETE_BATCH_RESULTS"
@@ -853,15 +846,14 @@ class BatchJobRunner:
                 self.repository.save_job(current)
 
             try:
-                async with subtitle_worker_slot(on_alignment_progress):
-                    subtitle = await self.subtitle_service.generate(
-                        job=job,
-                        chunks=chunks,
-                        merged_path=merged_path,
-                        srt_path=srt_path,
-                        azure_word_paths=word_paths,
-                        progress_callback=on_alignment_progress,
-                    )
+                subtitle = await self.subtitle_service.generate(
+                    job=job,
+                    chunks=chunks,
+                    merged_path=merged_path,
+                    srt_path=srt_path,
+                    azure_word_paths=word_paths,
+                    progress_callback=on_alignment_progress,
+                )
             except Exception as exc:
                 job = await self._offload(self.repository.get_job, job.id)
                 job.srt_path = None
@@ -1009,14 +1001,12 @@ class BatchJobRunner:
     @staticmethod
     def _payload(job: Job, chunks) -> dict[str, object]:
         identity_material = "|".join(
-            f"{chunk.sequence}:{chunk.text_sha256}:{chunk.ssml_sha256}"
-            for chunk in chunks
+            f"{chunk.sequence}:{chunk.text_sha256}:{chunk.ssml_sha256}" for chunk in chunks
         )
         identity = hashlib.sha256(identity_material.encode("utf-8")).hexdigest()[:24]
         return {
             "description": (
-                f"SuPeiYin/{identity}/{job.id}/"
-                f"{safe_output_name(job.display_name)[:80]}"
+                f"SuPeiYin/{identity}/{job.id}/{safe_output_name(job.display_name)[:80]}"
             ),
             "inputKind": "SSML",
             "inputs": [
@@ -1056,9 +1046,7 @@ class BatchJobRunner:
                 extension,
                 expected_count=len(input_sequences),
             )
-            word_members_by_sequence = {
-                _member_sequence(member): member for member in word_members
-            }
+            word_members_by_sequence = {_member_sequence(member): member for member in word_members}
             audio_members_by_sequence = {
                 _member_sequence(member): member for member in audio_members
             }
@@ -1072,9 +1060,7 @@ class BatchJobRunner:
             )
             summary_results = self._read_summary_results(archive, summary_member)
             if summary_member is not None:
-                summary_path = (
-                    chunks_dir.parent / f"batch-summary-{job.batch_synthesis_id}.json"
-                )
+                summary_path = chunks_dir.parent / f"batch-summary-{job.batch_synthesis_id}.json"
                 verified_members.append(
                     self._copy_member(
                         job.id,
@@ -1097,8 +1083,7 @@ class BatchJobRunner:
                 audio_member = audio_members_by_sequence.get(f"{remote_sequence:04d}")
                 summary_entry = (
                     summary_results[remote_sequence - 1]
-                    if summary_results is not None
-                    and remote_sequence <= len(summary_results)
+                    if summary_results is not None and remote_sequence <= len(summary_results)
                     else None
                 )
                 if summary_results is not None and summary_entry is None:
@@ -1121,9 +1106,7 @@ class BatchJobRunner:
                     self._mark_missing_batch_chunk(
                         chunk,
                         error_code="BATCH_AUDIO_MISSING",
-                        error_message=(
-                            "Azure Batch result did not include audio for this input"
-                        ),
+                        error_message=("Azure Batch result did not include audio for this input"),
                     )
                     continue
                 expected_audio_name = (
@@ -1145,11 +1128,11 @@ class BatchJobRunner:
                     continue
                 verified_members.append(
                     self._copy_member(
-                    job.id,
-                    archive,
-                    audio_member,
-                    audio_path,
-                    artifact_kind="batch_audio_member",
+                        job.id,
+                        archive,
+                        audio_member,
+                        audio_path,
+                        artifact_kind="batch_audio_member",
                         source_sequence=chunk.sequence,
                         remote_sequence=remote_sequence,
                     )

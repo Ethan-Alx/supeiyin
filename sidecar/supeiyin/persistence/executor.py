@@ -61,12 +61,15 @@ class DatabaseExecutor:
                     )
 
         try:
-            return await loop.run_in_executor(
-                self._executor,
-                partial(invoke),
-            )
-        finally:
+            future = self._executor.submit(partial(invoke))
+        except BaseException:
             self._capacity.release()
+            raise
+        # Cancelling an asyncio waiter cannot stop work already running in a
+        # thread. Keep its capacity until that work (or queued cancellation)
+        # actually completes, otherwise repeated cancellation defeats the bound.
+        future.add_done_callback(lambda _completed: self._capacity.release())
+        return await asyncio.wrap_future(future, loop=loop)
 
     def snapshot(self) -> dict[str, object]:
         with self._metrics_lock:

@@ -1,6 +1,6 @@
 [package]
 name = "supeiyin"
-version = "3.0.0"
+version = "3.1.6"
 description = "速配音 Windows desktop app"
 authors = ["InkForge"]
 edition = "2021"
@@ -37,6 +37,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

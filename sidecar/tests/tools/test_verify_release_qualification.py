@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+PRODUCT_VERSION = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
 
 
 def _load_tool():
@@ -25,7 +26,7 @@ def _write_record(
     *,
     evidence_type: str,
     dimensions: dict[str, object],
-    build_id: str = "3.0.0-rc.1-deadbeef",
+    build_id: str = f"{PRODUCT_VERSION}-rc.1-deadbeef",
     passed: bool = True,
     candidate_manifest_sha256: str = "b" * 64,
 ) -> None:
@@ -39,7 +40,7 @@ def _write_record(
                 "evidence_id": name,
                 "evidence_type": evidence_type,
                 "build_identity": {
-                    "product_version": "3.0.0",
+                    "product_version": PRODUCT_VERSION,
                     "build_id": build_id,
                     "git_commit": "deadbeef" * 5,
                     "dirty": False,
@@ -122,7 +123,8 @@ def test_complete_same_build_field_matrix_passes(tmp_path: Path) -> None:
     report = tool.verify_qualification(evidence)
 
     assert report["passed"] is True
-    assert report["build_id"] == "3.0.0-rc.1-deadbeef"
+    assert report["product_version"] == PRODUCT_VERSION
+    assert report["build_id"] == f"{PRODUCT_VERSION}-rc.1-deadbeef"
     assert report["missing"] == {}
 
 
@@ -175,6 +177,21 @@ def test_expected_candidate_identity_must_match(tmp_path: Path) -> None:
     assert report["passed"] is False
     assert "candidate_build_id_mismatch" in report["failures"]
     assert "candidate_git_commit_mismatch" in report["failures"]
+
+
+def test_product_version_follows_current_release_manifest(tmp_path: Path) -> None:
+    tool = _load_tool()
+    evidence = tmp_path / "evidence"
+    _complete_evidence(evidence)
+    record_path = evidence / "field-case-0.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["build_identity"]["product_version"] = "3.0.0"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    report = tool.verify_qualification(evidence)
+
+    assert report["product_version"] == PRODUCT_VERSION
+    assert "wrong_product_version" in report["failures"]
 
 
 def test_field_record_must_describe_a_complete_concrete_case(tmp_path: Path) -> None:

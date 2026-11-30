@@ -5,7 +5,8 @@ export function shouldUseNamedPipeFallback(
   body?: string,
 ): boolean {
   const normalizedMethod = method.toUpperCase();
-  const safeRead = normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS";
+  const safeRead = normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS"
+    || (normalizedMethod === "POST" && pathname === "/subtitle-imports/preview");
   const retryableMutation = pathname === "/diagnostics/cache-cleanup";
   if (!timedOut || safeRead || retryableMutation) {
     return true;

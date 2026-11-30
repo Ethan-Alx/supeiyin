@@ -186,9 +186,9 @@ export function TaskList({
                           重试
                         </button>
                       ) : primaryAction === "subtitles" ? (
-                        <button aria-label={`智能修复字幕：${job.display_name}`} onClick={() => void onJobAction(job.id, "subtitles")} title="智能修复字幕" type="button">
+                        <button aria-label={`修复字幕：${job.display_name}`} onClick={() => void onJobAction(job.id, "subtitles")} title="修复字幕" type="button">
                           <Subtitles size={16} aria-hidden />
-                          智能修复字幕
+                          修复字幕
                         </button>
                       ) : (
                         <button aria-label={`打开：${job.display_name}`} onClick={() => void onReveal(job.merged_path ?? job.srt_path ?? job.output_dir)} title="打开" type="button">
@@ -226,7 +226,7 @@ export function TaskList({
                           {rebuildable && primaryAction !== "subtitles" ? (
                             <button onClick={() => void onJobAction(job.id, "subtitles")} type="button">
                               <Subtitles size={16} aria-hidden />
-                              智能修复字幕
+                              修复字幕
                             </button>
                           ) : null}
                           {controls.canCancel ? (
@@ -294,6 +294,7 @@ export function JobDetail({
   job,
   stageEvents = [],
   timingCandidates = [],
+  evidenceErrors,
   onClose,
   onJobAction,
   onDeleteJob,
@@ -304,6 +305,7 @@ export function JobDetail({
   job?: TtsJob;
   stageEvents?: JobStageAttempt[];
   timingCandidates?: TimingCandidate[];
+  evidenceErrors?: { timingCandidates: boolean; stageEvents: boolean };
   onClose: () => void;
   onJobAction: (jobId: string, action: JobAction) => Promise<void>;
   onDeleteJob: (jobId: string) => Promise<void>;
@@ -319,11 +321,17 @@ export function JobDetail({
       </aside>
     );
   }
-  const quality = subtitleQualityPresentation(job.subtitle_quality);
+  const quality = subtitleQualityPresentation(job.subtitle_quality, job);
   const activeRequests = activeChunkSummaries(job);
-  const alignmentProgress = job.subtitle_quality?.alignment_progress;
+  const rawProgress = job.subtitle_quality?.alignment_progress;
+  const terminalQuality = job.subtitle_quality?.quality_level;
+  const alignmentProgress = rawProgress && (terminalQuality === "cancelled" || terminalQuality === "interrupted")
+    ? { ...rawProgress, stage: terminalQuality, event: terminalQuality }
+    : rawProgress;
   const timing = job.timing_metrics;
   const alignmentRuntime = job.subtitle_quality?.alignment_runtime;
+  const mappingCoverage = job.subtitle_quality?.mapping_failure?.mapping_confidence
+    ?? job.subtitle_quality?.mapping_confidence;
   const runtimeCudaAvailable =
     alignmentRuntime?.cuda_available ?? alignmentProgress?.cuda_available ?? null;
   const runtimeCudaUsable =
@@ -387,9 +395,27 @@ export function JobDetail({
       subtitle: "生成字幕",
       publish: "发布产物",
       recovery: "恢复任务",
+      align: "对齐字幕",
+      checking_checkpoints: "检查已有对齐结果",
+      model_loading: "加载对齐模型",
+      model_loaded: "对齐模型已加载",
+      chunk_start: "准备当前分段",
+      chunk_aligning: "对齐当前分段",
+      chunk_completed: "当前分段已完成",
+      strategy_start: "尝试对齐策略",
+      strategy_failed: "本轮对齐未通过",
+      strategy_completed: "本轮对齐已完成",
+      waiting_subtitle_slot: "等待字幕资源",
+      queued: "等待执行",
+      running: "正在处理字幕",
+      failed: "字幕处理失败",
+      cancelled: "字幕已取消（保留最后进度）",
+      interrupted: "字幕已中断（保留最后进度）",
+      completed: "字幕处理完成",
     } as Record<string, string>)[stage] ?? stage;
   const stageStatusLabel = (status: string) =>
-    ({ running: "进行中", completed: "完成", failed: "失败", skipped: "跳过" } as Record<
+    ({ running: "进行中", completed: "完成", failed: "失败", skipped: "跳过",
+      cancelled: "已取消", cancelling: "正在取消", interrupted: "已中断", queued: "等待执行" } as Record<
       string,
       string
     >)[status] ?? status;
@@ -473,9 +499,10 @@ export function JobDetail({
         <dd>{job.subtitle_source ?? "-"}</dd>
         <dt>字幕 timing 来源</dt>
         <dd>{job.subtitle_timing_source ?? "-"}</dd>
-        <dt>Timing 可信度</dt>
+        <dt>时间候选检查</dt>
         <dd>
           {job.subtitle_quality?.timing_trust?.level ?? "-"}
+          {" · 仅时序结构"}
           {job.subtitle_quality?.timing_trust?.provider
             ? ` · ${job.subtitle_quality.timing_trust.provider}`
             : ""}
@@ -483,10 +510,16 @@ export function JobDetail({
             ? ` · ${job.subtitle_quality.timing_trust.anchor_count} 个锚点`
             : ""}
         </dd>
+        <dt>原文映射覆盖</dt>
+        <dd>{typeof mappingCoverage === "number" ? `${(mappingCoverage * 100).toFixed(2)}%` : "未记录"}</dd>
+        <dt>字幕发布校验</dt>
+        <dd>{job.subtitle_quality?.publication_passed === true ? "已通过"
+          : job.subtitle_quality?.publication_passed === false ? "未通过" : "未记录"}</dd>
         <dt>Timing 回退</dt>
         <dd>{job.subtitle_quality?.timing_fallback_reason || "-"}</dd>
         <dt>Timing 候选</dt>
         <dd>
+          {evidenceErrors?.timingCandidates ? <p role="status">时间候选读取失败，请刷新重试</p> : null}
           {timingCandidateLines.length ? (
             <ul className="gap-example-list">
               {timingCandidateLines.slice(0, 5).map((line, index) => (
@@ -519,7 +552,7 @@ export function JobDetail({
               ))}
             </ol>
           ) : (
-            "暂无阶段记录"
+            evidenceErrors?.stageEvents ? "阶段记录读取失败，请刷新重试" : "暂无阶段记录"
           )}
         </dd>
         <dt>字幕状态</dt>
@@ -616,9 +649,16 @@ export function JobDetail({
         </dd>
         <dt>字幕耗时</dt>
         <dd>
-          对齐累计 {formatSeconds(timing?.subtitle_alignment_seconds_sum)}；当前进度{" "}
+          对齐累计 {formatSeconds(timing?.subtitle_alignment_seconds_sum)}；本次总耗时{" "}
           {formatSeconds(timing?.subtitle_progress_elapsed_seconds)}；模型加载{" "}
           {formatSeconds(timing?.subtitle_model_load_seconds)}
+        </dd>
+        <dt>本次对齐执行</dt>
+        <dd>
+          {alignmentRuntime?.inference_executed === false
+            ? alignmentRuntime.timing_candidate_reused
+              ? "复用时间数据，未运行对齐模型" : "未运行对齐模型"
+            : alignmentRuntime?.inference_executed === true ? "已运行对齐模型" : "未记录"}
         </dd>
         <dt>字幕 GPU</dt>
         <dd>
@@ -641,7 +681,7 @@ export function JobDetail({
           {alignmentProgress ? (
             <div className="alignment-progress">
               <strong>
-                {alignmentProgress.stage ?? alignmentProgress.event ?? "running"}
+                {stageLabel(alignmentProgress.stage ?? alignmentProgress.event ?? "running")}
                 {alignmentProgress.model ? ` · ${alignmentProgress.model}` : ""}
               </strong>
               <span>
@@ -681,36 +721,9 @@ export function JobDetail({
         {canRebuildSubtitles(job) && (
           <>
             <button className="secondary-button" onClick={() => void onJobAction(job.id, "subtitles")} type="button">
-              智能修复字幕
+              修复字幕
             </button>
-            <details className="subtitle-rebuild-menu">
-              <summary className="secondary-button">
-                <MoreHorizontal size={17} aria-hidden />
-                高级修复
-              </summary>
-              <div>
-                <button onClick={() => void onJobAction(job.id, "subtitles-local")} type="button">
-                  重新本地对齐
-                </button>
-                <button
-                  onClick={() => void onJobAction(job.id, "subtitles-relayout")}
-                  title="复用已有 Azure word boundary 等 timing，只重做断句、排版和时间重排；不会调用 Azure，也不会重新跑本地对齐"
-                  type="button"
-                >
-                  仅重排版
-                </button>
-                <button
-                  onClick={() => void onJobAction(job.id, "subtitles-low-confidence")}
-                  title="重跑低可信或异常空窗分段；旧任务没有 checkpoint 时会执行全量对齐"
-                  type="button"
-                >
-                  重做异常窗口
-                </button>
-                <button onClick={() => void onJobAction(job.id, "subtitles-clear")} type="button">
-                  清缓存后重建
-                </button>
-              </div>
-            </details>
+
           </>
         )}
         <button className="secondary-button" onClick={() => void onOpenPath(job.merged_path, "音频")} type="button">

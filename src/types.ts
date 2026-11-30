@@ -274,6 +274,8 @@ export interface TtsJob {
   subtitle_pipeline_version?: string | null;
   subtitle_timing_source?: string | null;
   subtitle_quality?: {
+    publication_passed?: boolean;
+    mapping_failure?: { mapping_confidence?: number };
     mapping_confidence?: number;
     source_coverage?: number;
     cue_count?: number;
@@ -306,7 +308,7 @@ export interface TtsJob {
     warnings?: string[];
     subtitle_renderer?: string;
     cache_hit?: boolean;
-    quality_level?: "pending" | "publishable" | "review" | "needs_repair";
+    quality_level?: "pending" | "publishable" | "review" | "needs_repair" | "cancelled" | "interrupted";
     alignment_progress?: {
       progress_event?: string;
       event?: string;
@@ -414,6 +416,10 @@ export interface TtsJob {
       warnings?: string[];
     }[];
     alignment_runtime?: {
+      selected_candidate_reused?: boolean;
+      candidate_runtime?: { device_name?: string | null };
+      inference_executed?: boolean;
+      timing_candidate_reused?: boolean;
       cuda_available?: boolean;
       cuda_usable?: boolean;
       device_name?: string | null;
@@ -507,10 +513,34 @@ export interface CreateSubtitleJobPayload {
   client_request_id?: string;
   display_name: string;
   language: string;
-  audio_path: string;
+  audio_path?: string;
+  timing_bundle_path?: string;
+  bundle_entry_id?: string;
+  bundle_fingerprint?: string;
   input_path?: string;
   input_text?: string;
   output_dir: string;
+}
+
+export interface SubtitleBundleEntry {
+  entry_id: string;
+  audio_name: string;
+  source_origin: string;
+  source_preview: string;
+  source_characters: number;
+  word_count: number;
+  usable_word_count: number;
+  sentence_count: number;
+  duration_ms: number;
+  timing_level: "word" | "sentence" | "none";
+  can_relayout: boolean;
+  issues: string[];
+  fingerprint: string;
+}
+
+export interface SubtitleBundlePreview {
+  schema_version: number;
+  entries: SubtitleBundleEntry[];
 }
 
 export interface SubtitleRebuildOptions {

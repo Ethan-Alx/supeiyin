@@ -1,0 +1,71 @@
+{
+  "source": "renovation. Trevor replied that family assets were \"all the same bucket\" and promised",
+  "timings": [
+    {
+      "text": "renovation",
+      "start_ms": 0,
+      "end_ms": 680
+    },
+    {
+      "text": "Trevor",
+      "start_ms": 822,
+      "end_ms": 1182
+    },
+    {
+      "text": "replied",
+      "start_ms": 1182,
+      "end_ms": 1622
+    },
+    {
+      "text": "that",
+      "start_ms": 1622,
+      "end_ms": 1782
+    },
+    {
+      "text": "family",
+      "start_ms": 1782,
+      "end_ms": 2142
+    },
+    {
+      "text": "assets",
+      "start_ms": 2142,
+      "end_ms": 2622
+    },
+    {
+      "text": "were",
+      "start_ms": 2622,
+      "end_ms": 2822
+    },
+    {
+      "text": "all",
+      "start_ms": 2822,
+      "end_ms": 3021
+    },
+    {
+      "text": "the",
+      "start_ms": 3021,
+      "end_ms": 3142
+    },
+    {
+      "text": "same",
+      "start_ms": 3142,
+      "end_ms": 3421
+    },
+    {
+      "text": "bucket",
+      "start_ms": 3421,
+      "end_ms": 3822
+    },
+    {
+      "text": "and",
+      "start_ms": 3822,
+      "end_ms": 4061
+    },
+    {
+      "text": "promised",
+      "start_ms": 4061,
+      "end_ms": 4461
+    }
+  ],
+  "duration_ms": 4461
+}

@@ -47,27 +47,59 @@ class SubtitleRecoveryPlan:
             "required_action": self.required_action,
             "fingerprint": self.fingerprint,
             "pipeline_version": SubtitlePipeline.version,
+            "alignment_profile": "repair",
         }
 
 
 def classify_subtitle_failure(job: Job) -> str:
-    quality = job.subtitle_quality if isinstance(job.subtitle_quality, dict) else {}
-    code = str(job.error_code or "").upper()
-    message = str(job.error_message or "").lower()
-    if "RUNTIME" in code or "runtime" in message or "torch" in message:
+    return classify_subtitle_diagnostics(job.subtitle_quality, code=job.error_code,
+                                        message=job.error_message)
+
+
+NON_ALIGNMENT_FAILURES = frozenset({
+    "storage_unavailable", "runtime_unavailable", "publication_locked",
+    "layout_boundary", "resource_unavailable", "timeout",
+})
+
+
+def classify_subtitle_diagnostics(quality, *, code="", message="") -> str:
+    """One routing policy for the first operation and the user repair action."""
+    quality = quality if isinstance(quality, Mapping) else {}
+    scoped = quality.get("scoped_repair") or {}
+    structured = scoped.get("failure_class") or quality.get("failure_class")
+    if structured in NON_ALIGNMENT_FAILURES | {
+        "mapping_ambiguous", "timing_missing", "timing_untrusted",
+    }:
+        return structured
+    code = str(code or "").upper()
+    message = str(message or "").lower()
+    if "out of memory" in message:
+        return "resource_unavailable"
+    if "timeout" in message or "timed out" in message:
+        return "timeout"
+    if code == "SUBTITLE_STORAGE_UNAVAILABLE":
+        return "storage_unavailable"
+    if "RUNTIME" in code or any(token in message for token in (
+        "runtime unavailable", "runtime_unavailable", "runtime not ready", "torch",
+        "dll load failed",
+    )):
         return "runtime_unavailable"
     if code == "ARTIFACT_DESTINATION_LOCKED" or any(
         token in message
         for token in ("permissionerror", "winerror 5", "sharing violation", "access denied")
     ):
         return "publication_locked"
-    if any(token in message for token in ("dangling punctuation", "quote", "line width")):
+    if quality.get("imported_timing_repair_windows"):
+        return "mapping_ambiguous"
+    if any(token in message for token in ("dangling punctuation", "quote", "line width", "flash cue")):
         return "layout_boundary"
     if any(
         token in message
         for token in ("source/audio mismatch", "source audio mismatch", "稿音不一致")
     ):
-        return "source_audio_mismatch"
+        # Legacy mapping errors describe a suspicion, not independent audio
+        # verification. They must not disable the distinct recovery algorithm.
+        return "mapping_ambiguous"
     if any(token in message for token in ("mapping", "unmatched", "anchor", "cut")):
         return "mapping_ambiguous"
     if any(token in message for token in ("timing missing", "no timing", "no anchors")):
@@ -101,14 +133,7 @@ def build_recovery_plan(
     effective_relayout_only = relayout_only or (
         failure_class == "layout_boundary" and trusted_timing
     )
-    if failure_class == "source_audio_mismatch":
-        provider_strategy = "blocked_input_mismatch"
-        mapping_strategy = "blocked_input_mismatch"
-        layout_strategy = "unchanged"
-        changed: tuple[str, ...] = ()
-        executable = False
-        required_action = "replace_source_or_audio"
-    elif failure_class == "runtime_unavailable" and not force_local:
+    if failure_class == "runtime_unavailable" and not force_local:
         provider_strategy = "blocked_runtime_unavailable"
         mapping_strategy = "unchanged"
         layout_strategy = "unchanged"
@@ -118,16 +143,21 @@ def build_recovery_plan(
     elif effective_relayout_only:
         provider_strategy = "reuse_trusted_timing"
         mapping_strategy = "reuse_timing"
-        layout_strategy = "language_aware_relayout_v2"
+        layout_strategy = "source_boundary_repair_v3"
         changed = ("layout_strategy",)
-    elif force_local or not trusted_timing or failure_class in {
-        "timing_untrusted",
-        "mapping_ambiguous",
-        "runtime_unavailable",
-    }:
+    elif (
+        force_local
+        or not trusted_timing
+        or failure_class
+        in {
+            "timing_untrusted",
+            "mapping_ambiguous",
+            "runtime_unavailable",
+        }
+    ):
         provider_strategy = "local_forced_alignment"
         mapping_strategy = "windowed_monotonic_mapping_v2"
-        layout_strategy = "language_aware_layout_v2"
+        layout_strategy = "source_boundary_layout_v3"
         changed = (
             ("runtime", "provider", "mapping_strategy")
             if failure_class == "runtime_unavailable"
@@ -136,9 +166,20 @@ def build_recovery_plan(
     else:
         provider_strategy = "reuse_best_timing_candidate"
         mapping_strategy = "chunk_window_mapping_v2"
-        layout_strategy = "language_aware_layout_v2"
+        layout_strategy = "source_boundary_layout_v3"
         changed = ("mapping_strategy",)
     normalized_windows = _normalize_repair_windows(repair_windows)
+    mapping_failure = quality.get("mapping_failure")
+    if (
+        low_confidence_only and not normalized_windows
+        and isinstance(mapping_failure, Mapping)
+        and isinstance(mapping_failure.get("repair_window"), Mapping)
+    ):
+        provider_strategy = "blocked_missing_repair_context"
+        mapping_strategy = "blocked_missing_repair_context"
+        executable = False
+        required_action = "refresh_timing_evidence"
+        changed = ()
     if low_confidence_only or normalized_windows:
         changed = (*changed, "scope")
 
@@ -237,21 +278,41 @@ def derive_repair_windows(
     audio_duration_ms: int,
     source_length: int,
     context_ms: int = 10_000,
+    error_message: str = "",
 ) -> tuple[dict[str, int], ...]:
     """Build bounded repair windows from publish-gate evidence.
 
     The quality report stores both the silent gap and the neighbouring cue spans.
     We align the neighbouring spoken context, not the silence alone, then merge
     overlapping windows so the worker never processes the same range twice.
-    Legacy reports without source coordinates are intentionally not guessed.
+    Legacy reports without paired source/audio context are not guessed.
+    context_ms remains a compatible argument; ScopedRepair now expands both
+    coordinate systems together using verified anchors and an explicit budget.
     """
 
+    if classify_subtitle_diagnostics(quality, message=error_message) in NON_ALIGNMENT_FAILURES:
+        return ()
     examples = quality.get("large_gap_examples") if isinstance(quality, Mapping) else None
+    imported = (
+        quality.get("imported_timing_repair_windows") if isinstance(quality, Mapping) else None
+    )
+    if isinstance(imported, list | tuple) and imported:
+        windows = _normalize_repair_windows(imported)
+        if all(w["source_end"] <= source_length and w["audio_end_ms"] <= audio_duration_ms
+               for w in windows):
+            return windows
+        return ()
     mapping_failure = quality.get("mapping_failure") if isinstance(quality, Mapping) else None
+    mapping_windows = (
+        mapping_failure.get("repair_windows") if isinstance(mapping_failure, Mapping) else None
+    )
+    if isinstance(mapping_windows, (list, tuple)) and mapping_windows:
+        normalized = _normalize_repair_windows(mapping_windows)
+        if all(w["source_end"] <= source_length and w["audio_end_ms"] <= audio_duration_ms
+               for w in normalized):
+            return normalized
     mapping_window = (
-        mapping_failure.get("repair_window")
-        if isinstance(mapping_failure, Mapping)
-        else None
+        mapping_failure.get("repair_window") if isinstance(mapping_failure, Mapping) else None
     )
     if not isinstance(examples, list | tuple):
         examples = ()
@@ -263,10 +324,12 @@ def derive_repair_windows(
         source_end = min(source_length, max(0, int(raw.get("source_end") or 0)))
         if source_end <= source_start:
             continue
-        context_start = int(raw.get("context_start_ms") or raw.get("start_ms") or 0)
-        context_end = int(raw.get("context_end_ms") or raw.get("end_ms") or 0)
-        start_ms = max(0, context_start - context_ms)
-        end_ms = min(audio_duration_ms, context_end + context_ms)
+        if not all(key in raw for key in ("context_start_ms", "context_end_ms")):
+            continue
+        # The source span already includes these spoken neighbors. Additional
+        # audio alone would delete correctly aligned text during window merge.
+        start_ms = max(0, int(raw["context_start_ms"]))
+        end_ms = min(audio_duration_ms, int(raw["context_end_ms"]))
         if end_ms <= start_ms:
             continue
         candidates.append(
@@ -279,25 +342,22 @@ def derive_repair_windows(
             }
         )
     if isinstance(mapping_window, Mapping):
-        source_start = max(0, int(mapping_window.get("source_start") or 0))
-        source_end = min(
-            source_length,
-            max(0, int(mapping_window.get("source_end") or 0)),
+        context_keys = (
+            "context_source_start",
+            "context_source_end",
+            "context_audio_start_ms",
+            "context_audio_end_ms",
         )
-        anchor_start = max(
-            0,
-            int(mapping_window.get("left_anchor_end_ms") or 0),
-        )
-        anchor_end = min(
-            audio_duration_ms,
-            max(
-                anchor_start,
-                int(mapping_window.get("right_anchor_start_ms") or 0),
-            ),
-        )
-        start_ms = max(0, anchor_start - context_ms)
-        end_ms = min(audio_duration_ms, anchor_end + context_ms)
-        if source_end > source_start and end_ms > start_ms:
+        if all(key in mapping_window for key in context_keys):
+            source_start = int(mapping_window["context_source_start"])
+            source_end = int(mapping_window["context_source_end"])
+            start_ms = int(mapping_window["context_audio_start_ms"])
+            end_ms = int(mapping_window["context_audio_end_ms"])
+            if not (
+                0 <= source_start < source_end <= source_length
+                and 0 <= start_ms < end_ms <= audio_duration_ms
+            ):
+                return ()
             candidates.append(
                 {
                     "sequence": int(mapping_window.get("sequence") or 1),
@@ -314,10 +374,10 @@ def derive_repair_windows(
             merged
             and item["audio_start_ms"] <= merged[-1]["audio_end_ms"]
             and item["source_start"] <= merged[-1]["source_end"]
+            and item["source_end"] >= merged[-1]["source_start"]
         ):
-            merged[-1]["audio_end_ms"] = max(
-                merged[-1]["audio_end_ms"], item["audio_end_ms"]
-            )
+            merged[-1]["audio_end_ms"] = max(merged[-1]["audio_end_ms"], item["audio_end_ms"])
+            merged[-1]["source_start"] = min(merged[-1]["source_start"], item["source_start"])
             merged[-1]["source_end"] = max(merged[-1]["source_end"], item["source_end"])
             continue
         merged.append(dict(item))
@@ -328,11 +388,16 @@ def assert_plan_is_new(plan: SubtitleRecoveryPlan, previous: dict[str, object] |
     if not isinstance(previous, dict):
         return
     previous_fingerprint = previous.get("plan_fingerprint")
-    previous_outcome = str(previous.get("outcome") or "pending").lower()
+    # Legacy records without an outcome cannot prove that a run was unfinished.
+    previous_outcome = str(previous.get("outcome") or "unknown").lower()
     if previous_fingerprint == plan.fingerprint and previous_outcome not in {
         "completed",
         "publishable",
         "review",
+        "cancelled",
+        "interrupted",
+        "pending",
+        "running",
     }:
         changed = "、".join(plan.changed_dimensions) or "provider/mapping/layout"
         raise ValueError(

@@ -895,8 +895,10 @@ async def test_batch_job_keeps_generated_batch_recoverable_after_download_failur
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover_lost_submit", [False, True])
 async def test_batch_job_marks_polling_timeout_as_retryable_query_state(
     tmp_path: Path,
+    recover_lost_submit: bool,
 ) -> None:
     source = tmp_path / "story.txt"
     source.write_text("Long batch input.", encoding="utf-8")
@@ -929,28 +931,58 @@ async def test_batch_job_marks_polling_timeout_as_retryable_query_state(
     repository.create_job(job)
 
     class SlowBatch:
+        submit_calls = 0
+        reconcile_calls = 0
+        description = ""
+
+        async def reconcile(self, synthesis_id: str):
+            self.reconcile_calls += 1
+            if self.reconcile_calls == 1:
+                return None
+            if recover_lost_submit and self.reconcile_calls == 2:
+                raise NetworkConnectError("cannot yet confirm remote creation")
+            return {"description": self.description, "status": "Running"}
+
         async def submit(self, synthesis_id: str, payload: dict[str, object]) -> None:
+            self.submit_calls += 1
             assert synthesis_id.startswith("supeiyin-")
             assert payload["inputs"]
+            self.description = str(payload["description"])
+            if recover_lost_submit:
+                raise NetworkConnectError("remote created but response lost")
 
         async def wait_for_result(self, synthesis_id: str, **_kwargs) -> BatchResult:
             raise TimeoutError(f"Azure Batch 仍在处理中，可稍后继续查询: {synthesis_id}")
 
+    batch = SlowBatch()
     runner = BatchJobRunner(
         repository=repository,
         credentials=credentials,
         jobs_root=tmp_path / "job-data",
         gates=SchedulerGates(global_jobs=5, per_key_jobs=5, per_key_requests=5),
         connection_budget=ConnectionBudget(32),
-        batch_factory=lambda _key, _region: SlowBatch(),
+        batch_factory=lambda _key, _region: batch,
     )
 
     result = await runner.run(job.id, JobControl())
+
+    if recover_lost_submit:
+        assert result.status == JobStatus.RECOVERABLE_FAILED
+        assert result.batch_submitted is False
+        result.transition(JobStatus.QUEUED)
+        repository.save_job(result)
+        result = await runner.run(job.id, JobControl())
 
     assert result.status == JobStatus.RECOVERABLE_FAILED
     assert result.batch_submitted is True
     assert result.error_code == "BATCH_POLL_TIMEOUT"
     assert "继续查询" in (result.error_message or "")
+    assert len(repository.list_account_usage_events(job.account_id, job_id=job.id)) == 1
+    result.transition(JobStatus.QUEUED)
+    repository.save_job(result)
+    await runner.run(job.id, JobControl())
+    assert batch.submit_calls == 1
+    assert len(repository.list_account_usage_events(job.account_id, job_id=job.id)) == 1
 
 
 @pytest.mark.asyncio

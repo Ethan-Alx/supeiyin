@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -34,20 +35,14 @@ class AdaptiveConcurrencyPolicy:
     def on_network_error(self) -> int:
         self._network_errors += 1
         self._successes = 0
-        if (
-            self._network_errors % self.error_threshold == 0
-            and self.current_limit > 1
-        ):
+        if self._network_errors % self.error_threshold == 0 and self.current_limit > 1:
             self.current_limit -= 1
         return self.current_limit
 
     def on_success(self) -> int:
         self._successes += 1
         recovery_threshold = max(4, self.current_limit)
-        if (
-            self.current_limit < self.initial_limit
-            and self._successes >= recovery_threshold
-        ):
+        if self.current_limit < self.initial_limit and self._successes >= recovery_threshold:
             self.current_limit += 1
             self._successes = 0
             self._network_errors = max(
@@ -152,6 +147,7 @@ async def run_pending_chunks(
     endpoint_health: EndpointHealthRegistry | None = None,
     endpoint_key: str | None = None,
     database_executor: DatabaseExecutor | None = None,
+    skip_sequences: frozenset[int] = frozenset(),
 ) -> None:
     if max_attempts < 1:
         raise ValueError("max_attempts must be positive")
@@ -162,20 +158,13 @@ async def run_pending_chunks(
     database_executor = database_executor or shared_database_executor()
     stored_chunks = await database_executor.run(repository.list_chunks, job_id)
     pending = [
-        chunk
-        for chunk in stored_chunks
-        if chunk.status != ChunkStatus.COMPLETED
+        chunk for chunk in stored_chunks
+        if chunk.status != ChunkStatus.COMPLETED and chunk.sequence not in skip_sequences
     ]
-    eligible_for_attempt = [
-        chunk for chunk in pending if chunk.attempt < max_attempts
-    ]
+    eligible_for_attempt = [chunk for chunk in pending if chunk.attempt < max_attempts]
     initial_wave_size = min(max_concurrency, len(eligible_for_attempt))
-    initial_wave_sequences = {
-        chunk.sequence for chunk in eligible_for_attempt[:initial_wave_size]
-    }
-    initial_wave_barrier = (
-        asyncio.Barrier(initial_wave_size) if initial_wave_size > 1 else None
-    )
+    initial_wave_sequences = {chunk.sequence for chunk in eligible_for_attempt[:initial_wave_size]}
+    initial_wave_barrier = asyncio.Barrier(initial_wave_size) if initial_wave_size > 1 else None
     ordered_chunks = sorted(stored_chunks, key=lambda item: item.sequence)
     source_spans: dict[int, tuple[int, int]] = {}
     source_cursor = 0
@@ -213,15 +202,34 @@ async def run_pending_chunks(
         while chunk.attempt < max_attempts:
             chunk.attempt += 1
             attempt_number = chunk.attempt
+            physical_attempt_id = (
+                f"{job.id}:rest-attempt-{chunk.sequence:04d}-{attempt_number:02d}:"
+                f"{uuid.uuid4().hex}"
+            )
             attempt_started_at = datetime.now(UTC)
             chunk.status = ChunkStatus.RUNNING
             chunk.error_code = None
             chunk.error_message = None
             await database_executor.run(repository.save_chunk, chunk)
-            if (
-                initial_wave_barrier is not None
-                and chunk.sequence in initial_wave_sequences
-            ):
+            await database_executor.run(
+                repository.record_stage_attempt,
+                job_id=job.id,
+                stage="rest_chunk",
+                status="prepared",
+                attempt=attempt_number,
+                provider="azure-rest",
+                started_at=attempt_started_at,
+                attempt_id=physical_attempt_id,
+                safe_details={
+                    "chunk_id": chunk.chunk_id,
+                    "source_text_sha256": chunk.text_sha256,
+                    "source_span": {
+                        "start": source_spans[chunk.sequence][0],
+                        "end": source_spans[chunk.sequence][1],
+                    },
+                },
+            )
+            if initial_wave_barrier is not None and chunk.sequence in initial_wave_sequences:
                 # Persist the whole first wave before any provider request is
                 # allowed to dominate the very short scheduling window.  This
                 # preserves durable RUNNING state and also makes the configured
@@ -247,29 +255,19 @@ async def run_pending_chunks(
                         repository.record_usage_event,
                         account_id=job.account_id,
                         job_id=job.id,
-                        scope=(
-                            f"rest-attempt-{chunk.sequence:04d}-"
-                            f"{chunk.attempt:02d}"
-                        ),
+                        scope=(f"rest-attempt-{chunk.sequence:04d}-{chunk.attempt:02d}"),
                         text=chunk.text,
                         mode="rest",
                         region=job.region,
                         voice_name=job.voice.short_name,
                         charge_basis="possibly_charged",
-                        logical_operation_id=(
-                            f"{job.id}:rest-chunk-{chunk.sequence:04d}"
-                        ),
-                        physical_attempt_id=(
-                            f"{job.id}:rest-attempt-{chunk.sequence:04d}-"
-                            f"{chunk.attempt:02d}"
-                        ),
+                        logical_operation_id=(f"{job.id}:rest-chunk-{chunk.sequence:04d}"),
+                        physical_attempt_id=physical_attempt_id,
                     )
                 chunk.error_code = error.code
                 chunk.error_message = str(error)
                 chunk.status = (
-                    ChunkStatus.FAILED_RETRYABLE
-                    if error.retryable
-                    else ChunkStatus.FAILED_TERMINAL
+                    ChunkStatus.FAILED_RETRYABLE if error.retryable else ChunkStatus.FAILED_TERMINAL
                 )
                 await database_executor.run(repository.save_chunk, chunk)
                 await database_executor.run(repository.refresh_job_counts, job_id)
@@ -282,9 +280,7 @@ async def run_pending_chunks(
                     provider="azure-rest",
                     started_at=attempt_started_at,
                     finished_at=datetime.now(UTC),
-                    elapsed_ms=round(
-                        (asyncio.get_running_loop().time() - request_started) * 1000
-                    ),
+                    elapsed_ms=round((asyncio.get_running_loop().time() - request_started) * 1000),
                     safe_details={
                         "chunk_sequence": chunk.sequence,
                         "chunk_id": chunk.chunk_id,
@@ -314,20 +310,12 @@ async def run_pending_chunks(
                     },
                     error_code=error.code,
                     error_message=str(error),
-                    attempt_id=(
-                        f"{job.id}:rest_chunk:{chunk.sequence:04d}:{attempt_number:02d}"
-                    ),
+                    attempt_id=physical_attempt_id,
                 )
                 if isinstance(error, NetworkReadError) and concurrency_policy is not None:
                     async with policy_lock:
-                        await limiter.set_limit(
-                            concurrency_policy.on_network_error()
-                        )
-                if (
-                    endpoint_health is not None
-                    and endpoint_key
-                    and error.retryable
-                ):
+                        await limiter.set_limit(concurrency_policy.on_network_error())
+                if endpoint_health is not None and endpoint_key and error.retryable:
                     endpoint_health.record_failure(
                         endpoint_key,
                         error=str(error),
@@ -340,15 +328,11 @@ async def run_pending_chunks(
                 if endpoint_health is not None and endpoint_key:
                     endpoint_health.record_success(
                         endpoint_key,
-                        duration_seconds=(
-                            asyncio.get_running_loop().time() - request_started
-                        ),
+                        duration_seconds=(asyncio.get_running_loop().time() - request_started),
                         first_byte_seconds=(
                             max(
                                 0.0,
-                                (
-                                    chunk.first_byte_at - chunk.request_started_at
-                                ).total_seconds(),
+                                (chunk.first_byte_at - chunk.request_started_at).total_seconds(),
                             )
                             if chunk.first_byte_at is not None
                             and chunk.request_started_at is not None
@@ -363,6 +347,7 @@ async def run_pending_chunks(
                 chunk.error_message = None
                 await database_executor.run(repository.save_chunk, chunk)
                 await database_executor.run(repository.refresh_job_counts, job_id)
+
                 await database_executor.run(
                     repository.record_stage_attempt,
                     job_id=job.id,
@@ -372,9 +357,7 @@ async def run_pending_chunks(
                     provider="azure-rest",
                     started_at=attempt_started_at,
                     finished_at=datetime.now(UTC),
-                    elapsed_ms=round(
-                        (asyncio.get_running_loop().time() - request_started) * 1000
-                    ),
+                    elapsed_ms=round((asyncio.get_running_loop().time() - request_started) * 1000),
                     safe_details={
                         "chunk_sequence": chunk.sequence,
                         "chunk_id": chunk.chunk_id,
@@ -402,9 +385,7 @@ async def run_pending_chunks(
                             else None
                         ),
                     },
-                    attempt_id=(
-                        f"{job.id}:rest_chunk:{chunk.sequence:04d}:{attempt_number:02d}"
-                    ),
+                    attempt_id=physical_attempt_id,
                 )
                 break
 

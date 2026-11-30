@@ -95,8 +95,7 @@ def _cluster_half_units(cluster: str, language: str) -> int:
     if all(character.isspace() for character in bases):
         return 1
     if any(
-        unicodedata.east_asian_width(character) in {"W", "F"}
-        or ord(character) >= 0x1F000
+        unicodedata.east_asian_width(character) in {"W", "F"} or ord(character) >= 0x1F000
         for character in bases
     ):
         return 2
@@ -104,6 +103,8 @@ def _cluster_half_units(cluster: str, language: str) -> int:
 
 
 def visual_half_units(text: str, language: str) -> int:
+    if language_root(language) not in {"zh", "ja", "ko"} and text.isascii():
+        return 2 * (len(text) - text.count("\r") - text.count("\n"))
     return sum(
         _cluster_half_units(text[start:end], language)
         for start, end in grapheme_spans(text)

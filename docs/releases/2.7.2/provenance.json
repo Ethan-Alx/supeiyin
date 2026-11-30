@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-07-05T08:09:16.453561+00:00",
+  "product": "速配音",
+  "identifier": "com.inkforge.supeiyin",
+  "version": "2.7.2",
+  "git": {
+    "commit": "e0d9c1b76689b847062f4aa118252b84e3922672",
+    "status_short": "?? ./"
+  },
+  "build_inputs": {
+    "package_version": "2.7.2",
+    "tauri_version": "2.7.2",
+    "bundle_targets": [
+      "nsis"
+    ],
+    "external_bin": [
+      "binaries/supeiyin-sidecar"
+    ],
+    "resources": {
+      "resources/ffmpeg.exe": "resources/bin/ffmpeg.exe",
+      "resources/resource-manifest.json": "resources/resource-manifest.json",
+      "resources/user-manual.txt": "resources/user-manual.txt",
+      "resources/速配音操作手册.txt": "resources/速配音操作手册.txt"
+    }
+  },
+  "release_artifacts": {
+    "version": "2.7.2",
+    "root": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop",
+    "installer": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.7.2_x64-setup.exe",
+    "resource_manifest": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\resource-manifest.json",
+    "require_signatures": false,
+    "artifacts": [
+      {
+        "label": "installer",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.7.2_x64-setup.exe",
+        "exists": true,
+        "size_bytes": 72984965,
+        "sha256": "01d286501088a6d5c12e1668deea6e11a4bb49fcceccfaa9f8edb7646febbc82",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\閫熼厤闊砡2.7.2_x64-setup.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 46328506,
+        "sha256": "d6fa3d8422cbd62d9e189057d0323f4087fd6138e0cf9e005e04c28670ef5b3e",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:supeiyin-sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 46328506,
+        "sha256": "d6fa3d8422cbd62d9e189057d0323f4087fd6138e0cf9e005e04c28670ef5b3e",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:ffmpeg",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\ffmpeg.exe",
+        "exists": true,
+        "size_bytes": 87638016,
+        "sha256": "2ce797a0f88d7f067180338fb227f7b1928ea727bd9a4d7a1d022f7c52af71a3",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\ffmpeg.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:user-manual",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\user-manual.txt",
+        "exists": true,
+        "size_bytes": 4386,
+        "sha256": "d4faed7e279d80f78f69421025457c0301b5cabce1ee6e25a014a7d0604107ac",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      },
+      {
+        "label": "resource:user-manual-original-name",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\速配音操作手册.txt",
+        "exists": true,
+        "size_bytes": 4386,
+        "sha256": "d4faed7e279d80f78f69421025457c0301b5cabce1ee6e25a014a7d0604107ac",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      }
+    ],
+    "warnings": [
+      "installer signature status is NotSigned",
+      "sidecar signature status is NotSigned",
+      "resource:supeiyin-sidecar signature status is NotSigned",
+      "resource:ffmpeg signature status is NotSigned"
+    ],
+    "failures": []
+  },
+  "external_requirements": {
+    "windows_code_signing": "requires a trusted code signing certificate and signing configuration",
+    "tauri_updater": "requires signed update manifests and a stable update endpoint",
+    "clean_vm_matrix": "requires external Windows 10/11 VM coverage before public rollout"
+  }
+}

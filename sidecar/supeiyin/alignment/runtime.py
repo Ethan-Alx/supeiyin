@@ -3,10 +3,20 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
+from local_subtitle_aligner.operation import (
+    RuntimeOperation,
+    RuntimeOperationStopped,
+    run_probe,
+    runtime_operation,
+)
 from supeiyin.alignment.process import (
     external_python_dll_context,
     external_python_environment,
@@ -55,11 +65,29 @@ class AlignmentRuntimeBenchmark:
     benchmark_seconds: float | None = None
 
 
+@dataclass
+class _SharedPreparation:
+    operation: RuntimeOperation
+    result: Future = field(default_factory=Future)
+    waiters: int = 0
+    message: str = ""
+
+    def progress(self, message: str) -> None:
+        self.operation.check()
+        with _PREPARATIONS_LOCK:
+            self.message = message[:1024]
+
+
+_PREPARATIONS_LOCK = threading.Lock()
+_PREPARATIONS: dict[str, _SharedPreparation] = {}
+
+
 class AlignmentRuntimeManager:
     """Detect and prepare the shared local subtitle alignment runtime."""
 
     def __init__(self, runtime_dir: Path | None = None) -> None:
         self.runtime_dir = runtime_dir or self.default_runtime_dir()
+        self._accelerator_retry_at = 0.0
 
     @staticmethod
     def default_runtime_dir() -> Path:
@@ -77,6 +105,13 @@ class AlignmentRuntimeManager:
         return self.runtime_dir / "python_env" / "bin" / "python"
 
     def status(self) -> AlignmentRuntimeStatus:
+        deferred = time.monotonic() < self._accelerator_retry_at
+        status = self._probe_status(require_accelerator=not deferred)
+        if deferred and status.ready:
+            return replace(status, runtime_probe_warning='加速组件暂不可用，使用已有匹配环境；稍后自动重试准备')
+        return status
+
+    def _probe_status(self, *, require_accelerator: bool = True) -> AlignmentRuntimeStatus:
         python_path = self.python_path()
         if not python_path.exists():
             return AlignmentRuntimeStatus(
@@ -85,11 +120,13 @@ class AlignmentRuntimeManager:
                 python_path,
                 f"missing runtime python: {python_path}",
             )
+        modules = ('stable_whisper', 'torch', 'docx') + (
+            ('faster_whisper', 'ctranslate2') if require_accelerator else ())
         check = (
             _RUNTIME_PROBE_SCRIPT
             + "import json, sys\n"
             "import importlib.util\n"
-            "missing=[name for name in ('stable_whisper','torch','docx') "
+            f"missing=[name for name in {modules!r} "
             "if importlib.util.find_spec(name) is None]\n"
             "if missing:\n"
             "    raise SystemExit('missing packages: ' + ', '.join(missing))\n"
@@ -101,18 +138,19 @@ class AlignmentRuntimeManager:
             "print(json.dumps(payload, ensure_ascii=False))\n"
         )
         try:
-            with external_python_dll_context():
-                completed = subprocess.run(
-                    [str(python_path), "-c", check],
-                    env=external_python_environment(),
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=45,
-                    check=False,
-                    **_hidden_subprocess_kwargs(),
-                )
+            completed = partial(run_probe, launch_context=external_python_dll_context)(
+                [str(python_path), "-c", check],
+                env=external_python_environment(),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=45,
+                check=False,
+                **_hidden_subprocess_kwargs(),
+            )
+        except RuntimeOperationStopped:
+            raise
         except subprocess.TimeoutExpired:
             return AlignmentRuntimeStatus(
                 False,
@@ -202,15 +240,91 @@ class AlignmentRuntimeManager:
             return {}
         if not isinstance(marker, dict):
             return {}
-        previous = Path(str(marker.get("previous_runtime") or ""))
+        from local_subtitle_aligner.runtime import _verified_runtime_backup
+        previous = _verified_runtime_backup(self.runtime_dir, marker)
         return {
             "profile": marker.get("profile"),
             "requested_device": marker.get("requested_device"),
             "fallback_reason": marker.get("fallback_reason"),
-            "rollback_available": previous.is_dir(),
+            "rollback_available": previous is not None,
         }
 
-    def prepare(self, progress: Callable[[str], None] | None = None) -> AlignmentRuntimeStatus:
+    def prepare(
+        self, progress: Callable[[str], None] | None = None, *,
+        cancel_event: threading.Event | None = None,
+        timeout_seconds: float = 30 * 60,
+    ) -> AlignmentRuntimeStatus:
+        """Share preparation by runtime root; callers own only their waiting lease."""
+        if not 0 < timeout_seconds <= 30 * 60:
+            raise ValueError("runtime preparation timeout must be in (0, 1800] seconds")
+        caller = RuntimeOperation(time.monotonic() + timeout_seconds,
+                                  cancel_event or threading.Event())
+        key = os.path.normcase(str(self.runtime_dir.resolve()))
+        while True:
+            caller.check()
+            with _PREPARATIONS_LOCK:
+                shared = _PREPARATIONS.get(key)
+                if shared is None:
+                    if len(_PREPARATIONS) >= 8:
+                        raise RuntimeError("too many independent runtime preparations")
+                    shared = _SharedPreparation(RuntimeOperation(time.monotonic() + 30 * 60))
+                    _PREPARATIONS[key] = shared
+                    shared.waiters = 1
+                    owner = threading.Thread(
+                        target=self._prepare_owner, args=(key, shared), daemon=True,
+                        name="subtitle-runtime-prepare",
+                    )
+                    try:
+                        owner.start()
+                    except BaseException:
+                        del _PREPARATIONS[key]
+                        raise
+                    break
+                if not shared.operation.cancelled.is_set():
+                    shared.waiters += 1
+                    break
+            # A cancelled owner's cleanup must finish before a replacement starts.
+            caller.cancelled.wait(0.05)
+        last_message = ""
+        try:
+            while True:
+                caller.check()
+                with _PREPARATIONS_LOCK:
+                    message = shared.message
+                if progress and message and message != last_message:
+                    progress(message)
+                    last_message = message
+                if shared.result.done():
+                    return shared.result.result()
+                caller.cancelled.wait(0.05)
+        finally:
+            with _PREPARATIONS_LOCK:
+                shared.waiters -= 1
+                if shared.waiters == 0:
+                    if shared.result.done():
+                        if _PREPARATIONS.get(key) is shared:
+                            del _PREPARATIONS[key]
+                    else:
+                        shared.operation.cancelled.set()
+
+    def _prepare_owner(self, key: str, shared: _SharedPreparation) -> None:
+        try:
+            from local_subtitle_aligner.runtime import _runtime_install_lock
+
+            with runtime_operation(shared.operation):
+                # Cover downloads and probes as well as installation across processes.
+                with _runtime_install_lock(self.runtime_dir, lock_name="prepare.lock"):
+                    result = self._prepare_owned(shared.progress)
+                shared.operation.check()
+            shared.result.set_result(result)
+        except BaseException as exc:
+            shared.result.set_exception(exc)
+        finally:
+            with _PREPARATIONS_LOCK:
+                if shared.waiters == 0 and _PREPARATIONS.get(key) is shared:
+                    del _PREPARATIONS[key]
+
+    def _prepare_owned(self, progress: Callable[[str], None]) -> AlignmentRuntimeStatus:
         status = self.status()
         if status.ready:
             return status
@@ -224,11 +338,23 @@ class AlignmentRuntimeManager:
                 "local subtitle runtime is not installed and the resource manager is unavailable"
             ) from exc
         manager = ResourceManager(runtime_dir=self.runtime_dir)
-        prepare_alignment_environment(
-            manager,
-            require_runtime_python=True,
-            progress=progress,
-        )
+        try:
+            prepare_alignment_environment(
+                manager,
+                require_runtime_python=True,
+                progress=progress,
+            )
+        except RuntimeOperationStopped:
+            raise
+        except (OSError, RuntimeError):
+            # Staged installation preserves the active environment. A failed
+            # optional upgrade must not disable previously working alignment.
+            if not self._probe_status(require_accelerator=False).ready:
+                raise
+            self._accelerator_retry_at = time.monotonic() + 3600
+            progress('加速组件准备失败，继续使用已有字幕匹配环境')
+            return self.status()
+        self._accelerator_retry_at = 0.0
         status = self.status()
         if not status.ready:
             raise RuntimeError(status.message)
@@ -240,8 +366,26 @@ class AlignmentRuntimeManager:
         prefer_cuda: bool | None = None,
         model: str = "base",
         progress: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        timeout_seconds: float = 30 * 60,
     ) -> AlignmentRuntimeStatus:
         """Install a staged runtime and preload its model for in-app repair."""
+
+        from local_subtitle_aligner.runtime import _runtime_install_lock
+
+        if not 0 < timeout_seconds <= 30 * 60:
+            raise ValueError("runtime repair timeout must be in (0, 1800] seconds")
+        operation = RuntimeOperation(time.monotonic() + timeout_seconds,
+                                     cancel_event or threading.Event())
+        with (
+            runtime_operation(operation),
+            _runtime_install_lock(self.runtime_dir, lock_name="prepare.lock"),
+        ):
+            result = self._repair_owned(prefer_cuda=prefer_cuda, model=model, progress=progress)
+            operation.check()
+            return result
+
+    def _repair_owned(self, *, prefer_cuda, model, progress) -> AlignmentRuntimeStatus:
 
         try:
             from local_subtitle_aligner.runtime import ResourceManager
@@ -315,18 +459,19 @@ class AlignmentRuntimeManager:
             "    raise SystemExit(1)\n"
         )
         try:
-            with external_python_dll_context():
-                completed = subprocess.run(
-                    [str(python_path), "-c", script],
-                    env=external_python_environment(),
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=45,
-                    check=False,
-                    **_hidden_subprocess_kwargs(),
-                )
+            completed = partial(run_probe, launch_context=external_python_dll_context)(
+                [str(python_path), "-c", script],
+                env=external_python_environment(),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=45,
+                check=False,
+                **_hidden_subprocess_kwargs(),
+            )
+        except RuntimeOperationStopped:
+            raise
         except subprocess.TimeoutExpired:
             return AlignmentRuntimeBenchmark(
                 False,

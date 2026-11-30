@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from supeiyin.subtitles.pipeline import SubtitlePipeline
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -102,7 +104,7 @@ def test_golden_fixtures_replay_complete_pipeline_for_six_languages(
             Path(case["fixture_root"]),
             output_path=tmp_path / f"{case['case_id']}.srt",
         )
-        assert replay["pipeline_version"] == "3.4.0"
+        assert replay["pipeline_version"] == SubtitlePipeline.version
         assert replay["source_coverage"] == 1.0
         assert replay["word_split_count"] == 0
         assert replay["overlap_count"] == 0
@@ -119,9 +121,7 @@ def test_fixture_cli_with_output_runs_pipeline_replay(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     replay_tool = _load_tool("replay_subtitle_job")
-    fixture_root = (
-        PROJECT_ROOT / "sidecar" / "tests" / "fixtures" / "golden" / "ja-kinsoku"
-    )
+    fixture_root = PROJECT_ROOT / "sidecar" / "tests" / "fixtures" / "golden" / "ja-kinsoku"
     output_path = tmp_path / "ja-kinsoku.srt"
     monkeypatch.setattr(
         sys,
@@ -137,6 +137,6 @@ def test_fixture_cli_with_output_runs_pipeline_replay(
 
     assert replay_tool.main() == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["pipeline_version"] == "3.4.0"
+    assert report["pipeline_version"] == SubtitlePipeline.version
     assert report["srt_readback_verified"] is True
     assert output_path.is_file()

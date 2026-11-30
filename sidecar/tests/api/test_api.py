@@ -278,7 +278,7 @@ def test_alignment_runtime_repair_runs_as_persisted_background_task(
         alignment_device = "cpu"
 
     class FakeRuntimeManager:
-        def repair(self, *, prefer_cuda, model, progress):
+        def repair(self, *, prefer_cuda, model, progress, cancel_event):
             assert prefer_cuda is False
             assert model == "base"
             progress("创建托管 Python 环境")
@@ -317,6 +317,41 @@ def test_alignment_runtime_repair_runs_as_persisted_background_task(
     persisted = repository.get_maintenance_task(task_id)
     assert persisted["kind"] == "runtime_repair"
     assert persisted["status"] == "completed"
+
+
+@pytest.mark.parametrize("worker_error", [RuntimeError, TimeoutError])
+def test_runtime_repair_shutdown_signals_worker_and_preserves_resumable_state(
+    tmp_path, monkeypatch, worker_error
+):
+    entered = threading.Event()
+    stopped = threading.Event()
+    observed_cancel = threading.Event()
+
+    class FakeRuntimeManager:
+        def repair(self, *, cancel_event=None, **_kwargs):
+            entered.set()
+            try:
+                if cancel_event is not None and cancel_event.wait(2):
+                    observed_cancel.set()
+                elif cancel_event is None:
+                    time.sleep(0.3)
+                raise worker_error("isolated runtime preparation stopped")
+            finally:
+                stopped.set()
+
+    monkeypatch.setattr("supeiyin.api.app.AlignmentRuntimeManager", FakeRuntimeManager)
+    client, headers, repository, _backend = make_client(tmp_path)
+    with client:
+        response = client.post(
+            "/diagnostics/alignment-runtime/repair?client_request_id=shutdown-repair",
+            headers=headers, json={"prefer_cuda": False, "model": "base"},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        assert entered.wait(1)
+    assert stopped.wait(1)
+    assert observed_cancel.is_set()
+    assert repository.get_maintenance_task(task_id)["status"] == "interrupted"
 
 
 def test_alignment_runtime_repair_returns_structured_ensurepip_failure(
@@ -389,6 +424,23 @@ def test_alignment_runtime_rollback_restores_previous_runtime(
     assert response.status_code == 200
     assert response.json()["ready"] is True
     assert response.json()["message"] == "runtime rollback ok"
+
+
+def test_fresh_runtime_rollback_returns_actionable_unavailable_error(tmp_path, monkeypatch):
+    from supeiyin.alignment.runtime import AlignmentRuntimeManager
+    root = tmp_path / 'runtime'
+    active = root / 'python_env'
+    active.mkdir(parents=True)
+    (active / 'preserved.txt').write_text('active', encoding='utf-8')
+    (root / 'active-runtime.json').write_text('{"previous_runtime":null}', encoding='utf-8')
+    monkeypatch.setattr('supeiyin.api.app.AlignmentRuntimeManager',
+                        lambda: AlignmentRuntimeManager(root))
+    client, headers, _, _ = make_client(tmp_path)
+    response = client.post('/diagnostics/alignment-runtime/rollback', headers=headers)
+    assert response.status_code == 409
+    assert response.json()['detail']['error_code'] == 'runtime_rollback_unavailable'
+    assert '或回滚上一版' not in response.json()['detail']['recovery_action']
+    assert (active / 'preserved.txt').read_text(encoding='utf-8') == 'active'
 
 
 def test_support_diagnostic_reports_release_and_local_state(tmp_path: Path, monkeypatch) -> None:
@@ -841,6 +893,42 @@ def test_create_job_can_disable_subtitles(tmp_path: Path) -> None:
     assert stored.subtitle_status.value == "skipped"
 
 
+def test_completed_repair_metrics_use_runtime_and_do_not_invent_zero(tmp_path):
+    client, headers, repository, _ = make_client(tmp_path)
+    created = client.post("/jobs", headers=headers, json=job_payload(tmp_path))
+    job = repository.get_job(created.json()["id"])
+    job.subtitle_quality = {
+        "alignment_details": [{"scope": "repair_windows", "elapsed_seconds": 15.2}],
+        "alignment_runtime": {"inference_executed": True, "model_load_seconds": .866},
+    }
+    repository.save_job(job)
+    response = client.get(f"/jobs/{job.id}", headers=headers)
+    metrics = response.json()["timing_metrics"]
+    assert metrics["subtitle_alignment_seconds_sum"] is None
+    assert metrics["subtitle_model_load_seconds"] == .866
+    job.subtitle_quality["alignment_details"][0]["alignment_seconds"] = 2.549
+    repository.save_job(job)
+    metrics = client.get(f"/jobs/{job.id}", headers=headers).json()["timing_metrics"]
+    assert metrics["subtitle_alignment_seconds_sum"] == 2.549
+    job.subtitle_quality["subtitle_execution"] = {
+        "alignment_seconds": 222.5, "elapsed_seconds": 725.139, "model_load_seconds": 12.3,
+    }
+    repository.save_job(job)
+    metrics = client.get(f"/jobs/{job.id}", headers=headers).json()["timing_metrics"]
+    assert metrics["subtitle_alignment_seconds_sum"] == 222.5
+    assert metrics["subtitle_progress_elapsed_seconds"] == 725.139
+    assert metrics["subtitle_model_load_seconds"] == 12.3
+    from supeiyin.domain.models import SubtitleStatus
+    job.subtitle_status = SubtitleStatus.GENERATING
+    job.subtitle_quality["alignment_progress"] = {"subtitle_execution": {
+        "alignment_seconds": 3., "elapsed_seconds": 7., "model_load_seconds": 1.,
+    }}
+    repository.save_job(job)
+    metrics = client.get(f"/jobs/{job.id}", headers=headers).json()["timing_metrics"]
+    assert metrics["subtitle_alignment_seconds_sum"] == 3.
+    assert metrics["subtitle_progress_elapsed_seconds"] == 7.
+
+
 def test_subtitle_only_job_rebuilds_local_subtitles_without_usage(
     tmp_path: Path,
     monkeypatch,
@@ -1127,6 +1215,26 @@ def test_serialized_job_includes_retried_chunk_summaries(tmp_path: Path) -> None
     ]
 
 
+@pytest.mark.parametrize("recorded", [None, 0, 4])
+def test_job_summary_distinguishes_unrecorded_and_zero_quality_metrics(tmp_path, recorded):
+    client, headers, repository, _backend = make_client(tmp_path)
+    created = client.post("/jobs", headers=headers, json=job_payload(tmp_path))
+    job = repository.get_job(created.json()["id"])
+    fields = ["word_split_count", "overlap_count", "flash_count", "hard_issue_count",
+              "large_gap_count", "max_gap_ms", "language_unit_break_count",
+              "line_width_violation_count", "flicker_cue_count"]
+    job.subtitle_quality = {"quality_level": "review", **dict.fromkeys(fields, recorded)}
+    repository.save_job(job)
+    response = client.get("/jobs-page", headers=headers)
+    assert response.status_code == 200, response.text
+    quality = response.json()["items"][0]["subtitle_quality"]
+    for field in fields:
+        if recorded is None:
+            assert field not in quality, f"unrecorded {field} was presented as a measurement"
+        else:
+            assert quality[field] == recorded
+
+
 def test_jobs_summary_skips_heavy_details_and_single_job_keeps_them(tmp_path: Path) -> None:
     client, headers, repository, _backend = make_client(tmp_path)
     created = client.post("/jobs", headers=headers, json=job_payload(tmp_path))
@@ -1164,19 +1272,10 @@ def test_jobs_summary_skips_heavy_details_and_single_job_keeps_them(tmp_path: Pa
         "alignment_runtime": None,
         "source_coverage": None,
         "mapping_confidence": None,
-        "word_split_count": 0,
-        "overlap_count": 0,
-        "flash_count": 0,
-        "hard_issue_count": 0,
         "max_chars": None,
         "warnings": [],
             "hard_issues": [],
-            "large_gap_count": 0,
-            "max_gap_ms": 0,
             "layout_quality": None,
-            "language_unit_break_count": 0,
-            "line_width_violation_count": 0,
-            "flicker_cue_count": 0,
             "short_cue_ratio": None,
             "cue_density_per_minute": None,
         }

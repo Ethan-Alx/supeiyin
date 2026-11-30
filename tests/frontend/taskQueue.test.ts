@@ -1,8 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { queueAgeSeconds, queueSummary } from "../../src/features/tasks/taskUtils.ts";
+import { queueAgeSeconds, queueSummary, jobStatusLabel, progressOf } from "../../src/features/tasks/taskUtils.ts";
+import { isActiveJob } from "../../src/jobs.ts";
 import type { TtsJob } from "../../src/types.ts";
+
+test("terminal subtitles end stale queues and retain last progress", () => {
+  const job = { account_id: "local-subtitle", status: "completed", subtitle_status: "needs_repair",
+    subtitle_quality: { quality_level: "cancelled", alignment_progress: { stage: "waiting_subtitle_slot", progress_percent: 39 } },
+    queue: { queue_reason: "accepted", queue_since: "2026-01-01T00:00:00Z" } } as TtsJob;
+  assert.equal(jobStatusLabel(job), "字幕已取消");
+  assert.doesNotMatch(queueSummary(job), /已等待/);
+  assert.equal(progressOf(job), 39);
+  assert.equal(isActiveJob(job), false);
+  assert.equal(isActiveJob({ ...job, subtitle_status: "generating" }), true);
+});
 
 test("queue summary explains age, gate, position and stage in user language", () => {
   const job = {

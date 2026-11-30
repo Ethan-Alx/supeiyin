@@ -63,6 +63,32 @@ def test_adaptive_concurrency_steps_down_instead_of_collapsing_to_one() -> None:
     assert policy.on_network_error() == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_sequences", [frozenset({1}), frozenset({1, 2})])
+async def test_scheduler_excludes_resumable_parents_before_startup_barrier(
+    tmp_path: Path, skip_sequences: frozenset[int],
+) -> None:
+    repository, job = create_stored_job(tmp_path)
+    first = repository.list_chunks(job.id)[0]
+    first.status = ChunkStatus.PENDING
+    repository.save_chunk(first)
+    calls = []
+
+    async def worker(chunk):
+        calls.append(chunk.sequence)
+
+    await asyncio.wait_for(run_pending_chunks(
+        job.id, repository=repository,
+        gates=SchedulerGates(global_jobs=2, per_key_jobs=2, per_key_requests=2),
+        key_id="key", worker=worker, control=JobControl(), max_concurrency=5,
+        skip_sequences=skip_sequences,
+    ), timeout=3)
+
+    assert calls == ([] if 2 in skip_sequences else [2])
+    assert repository.list_chunks(job.id)[0].status == ChunkStatus.PENDING
+    assert repository.list_chunks(job.id)[0].attempt == 0
+
+
 def test_adaptive_concurrency_recovers_after_sustained_success() -> None:
     policy = AdaptiveConcurrencyPolicy(initial_limit=5, error_threshold=2)
     policy.on_network_error()
@@ -108,9 +134,7 @@ async def test_job_gate_reports_waiting_gate_position_and_acquisition() -> None:
 
     first_task = asyncio.create_task(first())
     await first_started.wait()
-    second_task = asyncio.create_task(
-        _enter_observed_job_slot(gates, "shared-key", observe)
-    )
+    second_task = asyncio.create_task(_enter_observed_job_slot(gates, "shared-key", observe))
     await asyncio.sleep(0)
 
     assert observations == [("scheduler_job_slot", 1)]
@@ -267,7 +291,25 @@ async def test_partial_network_read_records_a_possible_charge_attempt(
     events = repository.list_account_usage_events(job.account_id, job_id=job.id)
     assert len(events) == 1
     assert events[0].charge_basis == "possibly_charged"
-    assert events[0].physical_attempt_id.endswith("rest-attempt-0002-01")
+    assert events[0].scope == "rest-attempt-0002-01"
+
+    repository.reset_failed_chunks(job.id)
+    await run_pending_chunks(
+        job.id,
+        repository=repository,
+        gates=gates,
+        key_id="shared-key",
+        worker=worker,
+        control=JobControl(),
+        max_attempts=1,
+        retry_delay_seconds=0,
+    )
+    events = repository.list_account_usage_events(job.account_id, job_id=job.id)
+    assert len(events) == 2
+    assert len({event.physical_attempt_id for event in events}) == 2
+    attempts = repository.list_stage_attempts(job.id)
+    assert len(attempts) == 2
+    assert all(item.status == "failed_retryable" for item in attempts)
 
 
 @pytest.mark.asyncio

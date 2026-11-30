@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+PRODUCT_VERSION = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
 
 
 def _run(command: list[str], *, env: dict[str, str] | None = None) -> None:
@@ -143,8 +144,8 @@ def test_signed_candidate_is_promoted_without_rebuilding_or_mutation(
         encoding="utf-8",
     )
     build_identity = {
-        "product_version": "3.0.0",
-        "build_id": "3.0.0-rc-integration",
+        "product_version": PRODUCT_VERSION,
+        "build_id": f"{PRODUCT_VERSION}-rc-integration",
         "git_commit": "d" * 40,
         "dirty": False,
         "build_channel": "stable",

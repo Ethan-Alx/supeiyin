@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { TtsJob } from "../../src/types.ts";
 
 import {
   accountHealthPresentation,
@@ -14,6 +15,25 @@ import {
   taskNameForSelectedFile,
   voiceCapabilities
 } from "../../src/jobForm.ts";
+
+test("cancelled and unmeasured subtitle quality never claims publication", () => {
+  for (const quality of [{ quality_level: "cancelled" }, { quality_level: "interrupted" }, {}]) {
+    const result = subtitleQualityPresentation(quality as TtsJob["subtitle_quality"]);
+    assert.notEqual(result.level, "publishable");
+    assert.doesNotMatch(result.detail, /原稿覆盖完整/);
+  }
+});
+
+test("task artifact state overrides clean but stale quality", () => {
+  const quality = { quality_level: "publishable" as const, source_coverage: 1,
+    word_split_count: 0, overlap_count: 0, flash_count: 0, hard_issue_count: 0 };
+  const job = { subtitle_status: "needs_repair", srt_path: null,
+    subtitle_quality: quality } as TtsJob;
+  assert.equal(subtitleQualityPresentation(quality, job).level, "repair");
+  assert.doesNotMatch(copyableJobDetails({ ...job, voice: {}, chunk_summaries: [] } as TtsJob), /质量分级: 可发布/);
+  assert.notEqual(subtitleQualityPresentation(quality, { ...job, subtitle_status: "completed" }).level, "publishable");
+  assert.equal(subtitleQualityPresentation(quality, { ...job, subtitle_status: "completed", srt_path: "ok.srt" }).level, "publishable");
+});
 
 test("selecting another manuscript always replaces the previous task name", () => {
   assert.equal(taskNameForSelectedFile("C:\\stories\\new-story.docx"), "new-story");
@@ -190,7 +210,7 @@ test("needs-repair quality remains repair when hard-gate fields are missing", ()
 
   assert.equal(presentation.level, "repair");
   assert.match(presentation.label, /需修复/);
-  assert.match(presentation.detail, /智能修复字幕/);
+  assert.match(presentation.detail, /修复字幕/);
   assert.doesNotMatch(presentation.detail, /重建字幕/);
 });
 
@@ -198,7 +218,7 @@ test("missing subtitles point to evidence-driven repair instead of blind rebuild
   const presentation = subtitleQualityPresentation();
 
   assert.equal(presentation.level, "repair");
-  assert.match(presentation.detail, /智能修复字幕/);
+  assert.match(presentation.detail, /修复字幕/);
   assert.doesNotMatch(presentation.detail, /仅重建字幕/);
 });
 
@@ -301,6 +321,10 @@ test("copyable job details include diagnostics without manuscript or secret key"
       subtitle_status: "completed",
       subtitle_pipeline_version: "2.4.1",
       subtitle_quality: {
+        mapping_confidence: .97,
+        publication_passed: true,
+        alignment_runtime: {inference_executed: false, timing_candidate_reused: true,
+          candidate_runtime: {device_name: "NVIDIA GeForce RTX 4060"}},
         source_coverage: 1,
         word_split_count: 0,
         overlap_count: 0,
@@ -340,6 +364,10 @@ test("copyable job details include diagnostics without manuscript or secret key"
   assert.match(text, /账号: 张/);
   assert.match(text, /字幕来源: local_forced_alignment/);
   assert.match(text, /Timing 可信度: trusted/);
+  assert.match(text, /原文映射覆盖: 97.00%/);
+  assert.match(text, /本次对齐执行: 复用时间数据，未运行对齐模型/);
+  assert.match(text, /缓存记录设备: NVIDIA GeForce RTX 4060/);
+  assert.match(text, /字幕发布校验: 已通过/);
   assert.match(text, /Timing 锚点: 9321/);
   assert.match(text, /Timing 回退原因: chunk 2/);
   assert.match(text, /质量分级:/);

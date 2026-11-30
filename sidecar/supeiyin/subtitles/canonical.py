@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 import unicodedata
 from collections.abc import Sequence
@@ -37,9 +38,7 @@ def canonicalize_timing_text(text: str) -> str:
 
     normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
     return "".join(
-        character
-        for character in normalized
-        if unicodedata.category(character)[:1] in {"L", "N"}
+        character for character in normalized if unicodedata.category(character)[:1] in {"L", "N"}
     )
 
 
@@ -101,14 +100,47 @@ def build_coverage_diff(
     *,
     context_characters: int = 100,
 ) -> dict[str, object]:
-    """Return a deterministic character-level coverage failure report."""
+    """Describe a rejected coverage comparison with bounded diagnostic work.
 
-    matcher = difflib.SequenceMatcher(None, expected, actual, autojunk=False)
+    This report never decides whether to publish. Large unresolved spans are
+    labelled explicitly instead of inventing exact edit counts or running a
+    quadratic matcher over the whole manuscript.
+    """
+    prefix = 0
+    while prefix < min(len(expected), len(actual)) and expected[prefix] == actual[prefix]:
+        prefix += 1
+    expected_end, actual_end = len(expected), len(actual)
+    while (
+        expected_end > prefix
+        and actual_end > prefix
+        and expected[expected_end - 1] == actual[actual_end - 1]
+    ):
+        expected_end -= 1
+        actual_end -= 1
+    # Preserve existing detailed diagnostics for short text. Long common
+    # prefix/suffix runs need no matching and retain their absolute offsets.
+    offset = 0 if max(len(expected), len(actual)) <= 1024 else prefix
+    if offset == 0 and max(len(expected), len(actual)) <= 1024:
+        expected_end, actual_end = len(expected), len(actual)
+    expected_middle, actual_middle = expected[offset:expected_end], actual[offset:actual_end]
+    counts_exact = len(expected_middle) * len(actual_middle) <= 1_000_000
+    if counts_exact:
+        opcodes = (
+            (tag, es + offset, ee + offset, ass + offset, ae + offset)
+            for tag, es, ee, ass, ae in difflib.SequenceMatcher(
+                None,
+                expected_middle,
+                actual_middle,
+                autojunk=False,
+            ).get_opcodes()
+        )
+    else:
+        opcodes = iter([("unresolved", offset, expected_end, offset, actual_end)])
     missing = 0
     added = 0
     replaced = 0
     operations: list[dict[str, object]] = []
-    for tag, expected_start, expected_end, actual_start, actual_end in matcher.get_opcodes():
+    for tag, expected_start, expected_end, actual_start, actual_end in opcodes:
         if tag == "equal":
             continue
         expected_count = expected_end - expected_start
@@ -128,29 +160,30 @@ def build_coverage_diff(
                     "operation": tag,
                     "expected_span": [expected_start, expected_end],
                     "actual_span": [actual_start, actual_end],
-                    "expected_text": expected[expected_start:expected_end],
-                    "actual_text": actual[actual_start:actual_end],
+                    "expected_text": expected[
+                        expected_start : min(expected_end, expected_start + 160)
+                    ],
+                    "actual_text": actual[actual_start : min(actual_end, actual_start + 160)],
+                    "text_truncated": expected_count > 160 or actual_count > 160,
                 }
             )
 
-    first_index = min(len(expected), len(actual))
-    for index, (expected_character, actual_character) in enumerate(
-        zip(expected, actual, strict=False)
-    ):
-        if expected_character != actual_character:
-            first_index = index
-            break
-    context_start = max(0, first_index - max(0, context_characters))
-    context_end = first_index + max(0, context_characters) + 1
+    first_index = prefix
+    context_characters = max(0, min(200, context_characters))
+    context_start = max(0, first_index - context_characters)
+    context_end = first_index + context_characters + 1
     punctuation_groups = {
-        "quotes": '"\'“”‘’',
+        "quotes": "\"'“”‘’",
         "dashes": "-‐‑‒–—―",
         "ellipses": ".…",
         "entities": "&<>",
     }
     return {
-        "expected_canonical_text": expected,
-        "actual_canonical_text": actual,
+        "expected_canonical_text": expected[:160],
+        "actual_canonical_text": actual[:160],
+        "canonical_text_truncated": len(expected) > 160 or len(actual) > 160,
+        "expected_sha256": hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+        "actual_sha256": hashlib.sha256(actual.encode("utf-8")).hexdigest(),
         "expected_characters": len(expected),
         "actual_characters": len(actual),
         "first_mismatch": {
@@ -160,11 +193,14 @@ def build_coverage_diff(
             "expected_context": expected[context_start:context_end],
             "actual_context": actual[context_start:context_end],
         },
+        "edit_counts_exact": counts_exact,
         "edit_counts": {
             "missing": missing,
             "added": added,
             "replaced": replaced,
-        },
+        }
+        if counts_exact
+        else None,
         "operations": operations,
         "cause_checks": {
             "whitespace_counts_differ": sum(character.isspace() for character in expected)

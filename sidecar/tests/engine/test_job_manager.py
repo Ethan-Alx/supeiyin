@@ -1,11 +1,14 @@
 import asyncio
+import errno
 import json
+import os
 import threading
 import wave
 from pathlib import Path
 
 import pytest
 
+from supeiyin.alignment.runner import AlignmentResult
 from supeiyin.domain.models import (
     AudioArtifactStatus,
     Chunk,
@@ -23,16 +26,19 @@ from supeiyin.engine.job_manager import JobManager
 from supeiyin.engine.scheduler import run_chunks
 from supeiyin.media.publisher import ArtifactPublisher
 from supeiyin.persistence.repository import Repository
-from supeiyin.subtitles.service import SubtitleGenerationError, SubtitleResult
+from supeiyin.subtitles.pipeline import RawTiming
+from supeiyin.subtitles.service import SubtitleGenerationError, SubtitleResult, SubtitleService
 
 
-def stored_job(repository: Repository, tmp_path: Path, mode: TtsMode) -> Job:
+def stored_job(
+    repository: Repository, tmp_path: Path, mode: TtsMode, *, account_id: str = "account-1",
+) -> Job:
     job = Job.new(
         JobCreate(
             display_name="后台任务",
             mode=mode,
             language="zh-CN",
-            account_id="account-1",
+            account_id=account_id,
             region="southeastasia",
             voice=VoiceSettings(
                 short_name="zh-CN-XiaoqiuNeural",
@@ -54,6 +60,216 @@ def write_wav(path: Path, duration_seconds: float = 0.1) -> None:
         stream.setsampwidth(2)
         stream.setframerate(sample_rate)
         stream.writeframes(b"\0\0" * int(sample_rate * duration_seconds))
+
+
+@pytest.mark.asyncio
+async def test_repair_button_keeps_low_coverage_evidence_for_local_recovery(tmp_path):
+    import hashlib
+    from supeiyin.subtitles.timing_store import TimingCandidateStore, file_sha256
+
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    text = "".join(chr(0x4e00+i) for i in range(400))
+    job.input_path.write_text(text, encoding="utf-8")
+    job.input_snapshot_path = job.input_path
+    job.merged_path = tmp_path / "audio.wav"
+    write_wav(job.merged_path, 100)
+    job.status = JobStatus.COMPLETED
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    job.total_chunks = job.completed_chunks = 1
+    job.error_message = "timing mapping confidence 0.9375 below required 0.9500"
+    job.subtitle_quality = {"mapping_failure": {"failure_kind":"low_mapping_confidence"}}
+    repository.save_job(job)
+    chunk = Chunk.from_text(job.id, 1, text, "fixture")
+    chunk.output_path = job.merged_path
+    chunk.duration_ms = 100000
+    chunk.status = ChunkStatus.COMPLETED
+    repository.add_chunks(job.id, [chunk])
+    good = [RawTiming(ch, i*250, (i+1)*250) for i,ch in enumerate(text)]
+    TimingCandidateStore(tmp_path/"jobs"/job.id/"timing-candidates", {
+        "source_sha256":hashlib.sha256(text.encode()).hexdigest(),
+        "audio_sha256":file_sha256(job.merged_path), "language":"zh-CN",
+        "audio_duration_ms":100000,
+    }).save({"provider":"local_forced_alignment", "scope":"job", "timings":[
+        {"text":t.text, "start_ms":t.start_ms, "end_ms":t.end_ms}
+        for i,t in enumerate(good) if not 110 <= i < 135]})
+    calls = []
+
+    class Alignment:
+        async def align_job(self, **request):
+            calls.append(request)
+            assert request.get("repair_windows"), "repair button lost previous mapping evidence"
+            assert not request.get("whole_document")
+            return AlignmentResult(timings=tuple(good),source="local_forced_alignment",message="repaired")
+
+    manager = JobManager(repository, rest_runner=None, batch_runner=None,
+        subtitle_service=SubtitleService(alignment_runner=Alignment(), internal_root=tmp_path/"jobs"))
+    await manager.rebuild_subtitles_async(job.id)
+    result = await manager.wait(job.id)
+    assert result.subtitle_status == SubtitleStatus.COMPLETED, result.error_message
+    assert len(calls) == 1
+    assert result.srt_path.is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear_cache", [False, True])
+@pytest.mark.parametrize("interruption", ["cancel", "disk_full"])
+async def test_manager_resumes_validated_windows_after_interruption_with_real_subtitle_service(
+    tmp_path, monkeypatch, clear_cache, interruption,
+):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    text = "开头第一中间第二结尾。"
+    source = tmp_path / "source.txt"
+    source.write_text(text, encoding="utf-8")
+    audio = tmp_path / "audio.wav"
+    write_wav(audio, 10)
+    job.status = JobStatus.COMPLETED
+    job.merged_path = audio
+    job.input_snapshot_path = source
+    job.input_characters = len(text)
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    job.error_message = "timing mapping failed"
+    job.subtitle_quality = {"large_gap_examples": [
+        {"source_start": start, "source_end": start + 2, "chunk_sequence": 1,
+         "start_ms": time_ms, "end_ms": time_ms + 1500,
+         "context_start_ms": time_ms, "context_end_ms": time_ms + 1500}
+        for start, time_ms in [(2, 2000), (6, 6000)]
+    ]}
+    repository.save_job(job)
+    chunk = Chunk.from_text(job.id, 1, text, "settings")
+    chunk.status = ChunkStatus.COMPLETED
+    chunk.output_path = audio
+    chunk.duration_ms = 10_000
+    repository.add_chunks(job.id, [chunk])
+    root = tmp_path / "jobs"
+    word_path = root / job.id / "chunks" / "0001.word.json"
+    word_path.parent.mkdir(parents=True)
+    word_path.write_text(json.dumps([
+        {"Text": word, "AudioOffset": start, "Duration": 1500, "TimeUnit": "ms"}
+        for word, start in [("开头", 0), ("错字", 2000), ("中间", 4000),
+                            ("错字", 6000), ("结尾。", 8000)]
+    ]), encoding="utf-8")
+    calls = []
+    cancel_second = True
+    replace = os.replace
+    disk_failure_pending = interruption == "disk_full"
+
+    def fail_second_reservation(source, destination):
+        nonlocal disk_failure_pending
+        if disk_failure_pending and Path(destination).name == "scoped-repair.json":
+            attempt = json.loads(Path(source).read_text(encoding="utf-8"))["state"]["attempts"][-1]
+            if attempt["number"] == 2 and attempt["status"] == "running":
+                disk_failure_pending = False
+                raise OSError(errno.ENOSPC, "repair checkpoint disk full")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_second_reservation)
+
+    class Alignment:
+        async def align_job(self, *, repair_windows, baseline_timings, **_kwargs):
+            window = repair_windows[0]
+            calls.append(window["source_start"])
+            if interruption == "cancel" and cancel_second and window["source_start"] == 6:
+                raise asyncio.CancelledError()
+            timings = [RawTiming(text[window["source_start"]:window["source_end"]],
+                                 window["audio_start_ms"], window["audio_end_ms"])]
+            timings.extend(item for item in baseline_timings if
+                           item.end_ms <= window["audio_start_ms"] or
+                           item.start_ms >= window["audio_end_ms"])
+            return AlignmentResult(tuple(sorted(timings, key=lambda item: item.start_ms)),
+                                   "local_forced_alignment", "repaired")
+
+    class NeverTts:
+        async def run(self, *_args):
+            raise AssertionError("subtitle recovery must not synthesize audio")
+
+    def make_manager(repo):
+        return JobManager(
+            repo, rest_runner=NeverTts(), batch_runner=NeverTts(), jobs_root=root,
+            subtitle_service=SubtitleService(alignment_runner=Alignment(), internal_root=root),
+        )
+
+    manager = make_manager(repository)
+    manager.rebuild_subtitles(job.id, force_local=True, low_confidence_only=True,
+                              clear_cache=clear_cache)
+    cancelled = await manager.wait(job.id)
+    assert cancelled.error_code == (
+        "SUBTITLE_INTERRUPTED" if interruption == "cancel" else "SUBTITLE_STORAGE_UNAVAILABLE"
+    )
+    report = json.loads((root / job.id / "subtitle_recovery.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "interrupted"
+    cancel_second = False
+    repository = Repository(tmp_path / "jobs.db")
+    manager = make_manager(repository)
+    manager.rebuild_subtitles(job.id, force_local=True, low_confidence_only=True,
+                              clear_cache=clear_cache)
+    result = await manager.wait(job.id)
+    assert result.subtitle_status == SubtitleStatus.COMPLETED, result.error_message
+    assert calls == ([2, 6, 6] if interruption == "cancel" else [2, 6])
+    assert repository.get_audio_artifact(job.id).status == AudioArtifactStatus.COMPLETED
+    assert repository.list_account_usage_events(job.account_id, job_id=job.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"relayout_only": True},
+        {"force_local": True, "clear_cache": True, "low_confidence_only": True},
+    ],
+)
+async def test_rebuild_restores_persisted_options_after_process_loss(
+    tmp_path, monkeypatch, options
+):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    audio = tmp_path / "audio.wav"
+    write_wav(audio)
+    job.status = JobStatus.COMPLETED
+    job.merged_path = audio
+    job.subtitle_requested = True
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    repository.save_job(job)
+    observed = []
+
+    class NeverTts:
+        async def run(self, *_args):
+            raise AssertionError("completed audio must not be synthesized")
+
+    class Recorder:
+        async def generate(self, **kwargs):
+            observed.append({key: kwargs[key] for key in options})
+            raise RuntimeError("stop after observing recovery options")
+
+    manager = JobManager(
+        repository,
+        rest_runner=NeverTts(),
+        batch_runner=NeverTts(),
+        subtitle_service=Recorder(),
+        jobs_root=tmp_path / "jobs",
+    )
+
+    def lose_scheduled_work(coroutine, **_kwargs):
+        coroutine.close()
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
+
+    with monkeypatch.context() as context:
+        context.setattr("supeiyin.engine.job_manager.asyncio.create_task", lose_scheduled_work)
+        manager.rebuild_subtitles(job.id, **options)
+    restarted = JobManager(
+        repository,
+        rest_runner=NeverTts(),
+        batch_runner=NeverTts(),
+        subtitle_service=Recorder(),
+        jobs_root=tmp_path / "jobs",
+    )
+    restarted.start()
+    await restarted.wait(job.id)
+    await restarted.stop(grace_period_seconds=0.1)
+    assert observed == [options]
 
 
 @pytest.mark.asyncio
@@ -267,9 +483,7 @@ async def test_manager_records_rejected_timing_candidates_on_subtitle_failure(
     candidates = repository.list_timing_candidates(job.id)
     assert len(candidates) == 1
     assert candidates[0].provider == "azure_word_boundary"
-    assert candidates[0].rejected_reason == (
-        "one timing anchor contains 180 canonical characters"
-    )
+    assert candidates[0].rejected_reason == ("one timing anchor contains 180 canonical characters")
 
 
 @pytest.mark.asyncio
@@ -304,9 +518,7 @@ async def test_manager_persists_publisher_failure_stage_and_timing_source(
                     "failure_stage": "srt_readback_coverage",
                     "diagnostic_path": str(diagnostic_path),
                     "part_srt_path": str(part_path),
-                    "coverage_diff": {
-                        "edit_counts": {"missing": 0, "added": 1, "replaced": 0}
-                    },
+                    "coverage_diff": {"edit_counts": {"missing": 0, "added": 1, "replaced": 0}},
                 },
             )
 
@@ -618,8 +830,10 @@ async def test_manager_recovers_queued_jobs_on_start(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("external_change", ["changed", "deleted"])
 async def test_subtitle_import_is_prepared_after_acceptance_and_then_aligned(
     tmp_path: Path,
+    external_change: str,
 ) -> None:
     repository = Repository(tmp_path / "jobs.db")
     source = tmp_path / "story.txt"
@@ -687,6 +901,34 @@ async def test_subtitle_import_is_prepared_after_acceptance_and_then_aligned(
     assert chunks[0].duration_ms == 100
     source_metadata = repository.get_source_document_metadata(job.id)
     assert source_metadata["text_characters"] == result.input_characters
+
+    # Recovery must use the accepted snapshot even if the external input changes.
+    accepted_hash = result.input_sha256
+    if external_change == "changed":
+        source.write_text("A different manuscript.", encoding="utf-8")
+    else:
+        source.unlink()
+    result.subtitle_status = SubtitleStatus.GENERATING
+    repository.save_job(result)
+    restarted = JobManager(
+        repository,
+        rest_runner=NeverTts(),
+        batch_runner=NeverTts(),
+        subtitle_service=SubtitleService(),
+        jobs_root=tmp_path / "jobs",
+    )
+    restarted.start()
+    recovered = await restarted.wait(job.id)
+    await restarted.stop(grace_period_seconds=0.1)
+    assert recovered.subtitle_status == SubtitleStatus.COMPLETED
+    assert recovered.input_sha256 == accepted_hash
+    assert recovered.subtitle_source_path == recovered.input_snapshot_path
+    assert (
+        recovered.input_snapshot_path.read_text(encoding="utf-8")
+        == "Imported subtitle source text."
+    )
+    assert repository.list_chunks(job.id)[0].text == "Imported subtitle source text."
+    assert repository.get_source_document_metadata(job.id)["raw_sha256"] == accepted_hash
 
 
 @pytest.mark.asyncio
@@ -984,8 +1226,7 @@ async def test_retry_resets_only_failed_chunks(tmp_path: Path) -> None:
     class FakeRunner:
         async def run(self, job_id, _control):
             observed.extend(
-                (chunk.status, chunk.attempt)
-                for chunk in repository.list_chunks(job_id)
+                (chunk.status, chunk.attempt) for chunk in repository.list_chunks(job_id)
             )
             result = repository.get_job(job_id)
             result.status = JobStatus.COMPLETED
@@ -1071,9 +1312,7 @@ async def test_rebuild_subtitles_uses_existing_merged_audio_without_tts(tmp_path
     job.error_code = "SUBTITLE_ALIGN_FAILED"
     job.error_message = "subtitle SRT readback failed: source text coverage changed"
     job.subtitle_quality = {
-        "large_gap_examples": [
-            {"chunk_sequence": 2, "start_ms": 1_000, "end_ms": 4_000}
-        ]
+        "large_gap_examples": [{"chunk_sequence": 2, "start_ms": 1_000, "end_ms": 4_000}]
     }
     repository.save_job(job)
     called: list[tuple[Path, bool, bool, bool, frozenset[int]]] = []
@@ -1162,9 +1401,7 @@ def test_subtitle_recovery_preview_explains_failure_change_and_scope(
     job.error_message = "timing mapping confidence below required"
     job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
     job.subtitle_quality = {
-        "large_gap_examples": [
-            {"chunk_sequence": 7, "start_ms": 1_000, "end_ms": 4_000}
-        ]
+        "large_gap_examples": [{"chunk_sequence": 7, "start_ms": 1_000, "end_ms": 4_000}]
     }
     repository.save_job(job)
     manager = JobManager(repository, rest_runner=None, batch_runner=None)
@@ -1181,8 +1418,9 @@ def test_subtitle_recovery_preview_explains_failure_change_and_scope(
     assert "provider" in plan["changed_dimensions"]
 
 
+@pytest.mark.parametrize("paired", [True, False])
 def test_mapping_failure_preview_targets_the_persisted_repair_window(
-    tmp_path: Path,
+    tmp_path: Path, paired: bool,
 ) -> None:
     repository = Repository(tmp_path / "jobs.db")
     job = stored_job(repository, tmp_path, TtsMode.REST)
@@ -1204,6 +1442,9 @@ def test_mapping_failure_preview_targets_the_persisted_repair_window(
                 "source_end": 3978,
                 "left_anchor_end_ms": 40_000,
                 "right_anchor_start_ms": 40_000,
+                **({"context_source_start": 2950, "context_source_end": 4020,
+                    "context_audio_start_ms": 38_000, "context_audio_end_ms": 42_000}
+                   if paired else {}),
             },
         }
     }
@@ -1213,17 +1454,22 @@ def test_mapping_failure_preview_targets_the_persisted_repair_window(
     repository.add_chunks(job.id, [chunk])
     manager = JobManager(repository, rest_runner=None, batch_runner=None)
 
-    plan = manager.preview_subtitle_recovery(job.id)
+    plan = manager.preview_subtitle_recovery(job.id, low_confidence_only=not paired)
 
     assert plan["failure_class"] == "mapping_ambiguous"
+    if not paired:
+        assert plan["executable"] is False
+        assert plan["required_action"] == "refresh_timing_evidence"
+        assert plan["repair_windows"] == []
+        return
     assert plan["retry_sequences"] == [1]
     assert plan["repair_windows"] == [
         {
             "sequence": 1,
-            "audio_start_ms": 30_000,
-            "audio_end_ms": 50_000,
-            "source_start": 3000,
-            "source_end": 3978,
+            "audio_start_ms": 38_000,
+            "audio_end_ms": 42_000,
+            "source_start": 2950,
+            "source_end": 4020,
         }
     ]
     assert plan["estimated_scope"] == "仅重做异常分段：#1"
@@ -1269,7 +1515,7 @@ def test_subtitle_recovery_fingerprint_tracks_persisted_timing_file_bytes(
     assert first["timing_identity"] != second["timing_identity"]
 
 
-def test_source_audio_mismatch_preview_blocks_unchanged_rebuild(
+def test_low_confidence_mismatch_preview_allows_distinct_repair(
     tmp_path: Path,
 ) -> None:
     repository = Repository(tmp_path / "jobs.db")
@@ -1280,17 +1526,62 @@ def test_source_audio_mismatch_preview_blocks_unchanged_rebuild(
     job.status = JobStatus.COMPLETED
     job.merged_path = merged
     job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
-    job.error_message = "source/audio mismatch at source offset 977"
+    job.error_message = ("source/audio mismatch likely: timing mapping confidence 0.2732 "
+                         "below required 0.9500; first unmatched canonical source offset 0")
     repository.save_job(job)
     manager = JobManager(repository, rest_runner=None, batch_runner=None)
 
     plan = manager.preview_subtitle_recovery(job.id)
 
-    assert plan["executable"] is False
-    assert plan["required_action"] == "replace_source_or_audio"
-    assert plan["estimated_scope"] == "必须更正文稿或音频；不会重复执行相同对齐"
-    with pytest.raises(InvalidTransition, match="更正文稿或音频"):
-        manager.rebuild_subtitles(job.id)
+    assert plan["executable"] is True
+    assert plan["required_action"] == ""
+    assert plan["force_local"] is True
+    assert plan["alignment_profile"] == "repair"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "interrupted", "completed"])
+@pytest.mark.parametrize("history_source", ["database", "checkpoint"])
+def test_recovery_preview_matches_execution_after_prior_attempt(tmp_path, outcome, history_source):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    merged = tmp_path / "output" / "recovery.wav"
+    write_wav(merged)
+    job = repository.get_job(job.id)
+    job.status = JobStatus.COMPLETED
+    job.merged_path = merged
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    job.error_code = "SUBTITLE_ALIGN_FAILED"
+    job.subtitle_quality = {"timing_trust": {"level": "unknown"}, "scoped_repair": {
+        "required_action": "请核对音频 00:27:29.360–00:28:28.670 与对应原稿；原音频和已验证的时间数据已保留。"
+    }}
+    repository.save_job(job)
+    manager = JobManager(repository, rest_runner=None, batch_runner=None)
+    first = manager.preview_subtitle_recovery(job.id)
+    if history_source == "database":
+        repository.record_subtitle_recovery_plan(
+            job_id=job.id, fingerprint=first["fingerprint"],
+            failure_class=first["failure_class"], changed_dimensions=first["changed_dimensions"],
+            plan=first, status=outcome,
+        )
+    else:
+        history = manager.jobs_root / job.id / "subtitle_recovery.json"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_text(json.dumps({"plan_fingerprint": first["fingerprint"],
+                                       "outcome": outcome}), encoding="utf-8")
+    before = repository.get_job(job.id).revision
+    second = manager.preview_subtitle_recovery(job.id)
+    assert second["executable"] is (outcome != "failed")
+    assert repository.get_job(job.id).revision == before
+    if outcome == "failed":
+        assert "27:29.360" in second["estimated_scope"]
+        assert "文稿与音频不一致" not in second["estimated_scope"]
+        with pytest.raises(InvalidTransition, match="27:29.360"):
+            manager.rebuild_subtitles(job.id)
+        assert not manager._subtitle_tasks
+        assert repository.get_job(job.id).revision == before
+        # New timing evidence must remain eligible for a different attempt.
+        manager._subtitle_recovery_identities = lambda _job: ("new-evidence", "runtime")
+        assert manager.preview_subtitle_recovery(job.id)["executable"] is True
 
 
 @pytest.mark.asyncio
@@ -1343,6 +1634,66 @@ async def test_smart_recovery_automatically_relayouts_trusted_timing_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repair_fails", [False, True])
+async def test_imported_repair_preserves_bundle_and_bounded_failure_context(
+    tmp_path: Path, repair_fails: bool,
+) -> None:
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    merged = tmp_path / "output" / "imported.wav"
+    write_wav(merged, 1)
+    job = repository.get_job(job.id)
+    job.account_id = "local-subtitle"
+    job.status = JobStatus.COMPLETED
+    job.merged_path = merged
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    job.error_message = "imported timing mapping requires bounded audio correction"
+    job.input_path.write_text("Existing text", encoding="utf-8")
+    job.input_characters = len("Existing text")
+    bundle = {"entry_id": "0", "source_origin": "summary_ssml"}
+    windows = [{"sequence": 1, "source_start": 0, "source_end": 5,
+                "audio_start_ms": 0, "audio_end_ms": 500}]
+    job.subtitle_quality = {"timing_bundle": bundle, "imported_timing_repair_windows": windows}
+    repository.save_job(job)
+    chunk = Chunk.from_text(job.id, 1, "Existing text", "settings")
+    chunk.status = ChunkStatus.COMPLETED
+    chunk.output_path = merged
+    chunk.duration_ms = 1000
+    repository.add_chunks(job.id, [chunk])
+    observed = []
+
+    class FakeSubtitleService:
+        async def generate(self, *, job: Job, srt_path: Path, repair_windows, **_kwargs):
+            observed.append((job.subtitle_quality["timing_bundle"],
+                             job.subtitle_quality["imported_timing_repair_windows"],
+                             list(repair_windows)))
+            if repair_fails:
+                raise SubtitleGenerationError(
+                    "runtime unavailable",
+                    diagnostics={"imported_timing_repair_windows": windows},
+                )
+            srt_path.parent.mkdir(parents=True, exist_ok=True)
+            srt_path.write_text(
+                "1\n00:00:00,000 --> 00:00:00,500\nExisting text\n", encoding="utf-8",
+            )
+            return SubtitleResult(srt_path=srt_path, source="local_forced_alignment",
+                                  quality={"source_coverage": 1.0}, message="repaired")
+
+    manager = JobManager(repository, rest_runner=None, batch_runner=None,
+                         subtitle_service=FakeSubtitleService())
+    manager.rebuild_subtitles(job.id)
+    completed = await manager.wait(job.id)
+
+    assert observed == [(bundle, windows, windows)]
+    if repair_fails:
+        assert completed.subtitle_status == SubtitleStatus.NEEDS_REPAIR
+        assert completed.subtitle_quality["timing_bundle"] == bundle
+        assert completed.subtitle_quality["imported_timing_repair_windows"] == windows
+    else:
+        assert completed.subtitle_status == SubtitleStatus.COMPLETED
+
+
+@pytest.mark.asyncio
 async def test_rebuild_subtitles_is_serialized_and_pending_is_not_a_failure(
     tmp_path: Path,
 ) -> None:
@@ -1368,10 +1719,14 @@ async def test_rebuild_subtitles_is_serialized_and_pending_is_not_a_failure(
     class SlowSubtitleService:
         async def generate(self, *, srt_path: Path, **_kwargs):
             nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
-            await asyncio.sleep(0.05)
-            active -= 1
+            from supeiyin.subtitles.concurrency import subtitle_worker_slot
+            # The model-bound service now owns reservation; lightweight
+            # imported layout is allowed to bypass it at the manager seam.
+            async with subtitle_worker_slot(_kwargs.get("progress_callback")):
+                active += 1
+                max_active = max(max_active, active)
+                await asyncio.sleep(0.05)
+                active -= 1
             srt_path.parent.mkdir(parents=True, exist_ok=True)
             srt_path.write_text(
                 "1\n00:00:00,000 --> 00:00:00,500\nExisting text\n",
@@ -1399,6 +1754,7 @@ async def test_rebuild_subtitles_is_serialized_and_pending_is_not_a_failure(
 
     assert pending_quality["quality_level"] == "pending"
     assert max_active == 1
+    assert all(repository.get_job(job.id).subtitle_status == SubtitleStatus.COMPLETED for job in jobs)
 
 
 @pytest.mark.asyncio
@@ -1444,6 +1800,180 @@ async def test_cancel_during_subtitling_preserves_completed_audio_artifact(
     assert result.subtitle_status == SubtitleStatus.NEEDS_REPAIR
     assert result.error_code == "SUBTITLE_CANCELLED"
     assert repository.get_audio_artifact(job.id).status == AudioArtifactStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["shutdown", "user", "unexpected"])
+@pytest.mark.parametrize("subtitle_only", [False, True])
+async def test_subtitle_batch_interruption_preserves_reason_and_restart_intent(
+    tmp_path, trigger, subtitle_only, monkeypatch,
+):
+    from supeiyin.subtitles import concurrency
+    monkeypatch.setattr(concurrency, "_GATE", None)
+    repository = Repository(tmp_path / "jobs.db")
+    jobs = []
+    for index in range(3):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        job = stored_job(repository, folder, TtsMode.REST,
+                         account_id="local-subtitle" if subtitle_only else "account-1")
+        if subtitle_only:
+            job.input_path.write_text("Hello world.", encoding="utf-8")
+        audio = folder / "output" / "audio.wav"
+        write_wav(audio)
+        job.status = JobStatus.COMPLETED
+        job.merged_path = audio
+        repository.save_job(job)
+        jobs.append(job)
+    started = asyncio.Event()
+    class NoTts:
+        async def run(self, *_args):
+            raise AssertionError("completed audio must not be synthesized again")
+    class Hold:
+        async def generate(self, **kwargs):
+            async with concurrency.subtitle_worker_slot(kwargs["progress_callback"]):
+                kwargs["progress_callback"]({"stage": "chunk_aligning", "progress_percent": 39})
+                started.set()
+                await asyncio.Event().wait()
+    manager = JobManager(repository, rest_runner=NoTts(), batch_runner=NoTts(),
+                         subtitle_service=Hold())
+    for job in jobs:
+        manager.rebuild_subtitles(job.id, force_local=True)
+    await asyncio.wait_for(started.wait(), 3)
+    for _ in range(100):
+        if all((repository.get_job(j.id).subtitle_quality or {}).get("alignment_progress")
+               for j in jobs):
+            break
+        await asyncio.sleep(.01)
+    if trigger == "shutdown":
+        await manager.stop(grace_period_seconds=0)
+    else:
+        tasks = list(manager._subtitle_tasks.values())
+        for job in jobs:
+            if trigger == "user":
+                manager.cancel(job.id)
+            else:
+                manager._subtitle_tasks[job.id].cancel()
+        await asyncio.gather(*tasks)
+    states = [repository.get_job(j.id) for j in jobs]
+    for state in states:
+        quality = state.subtitle_quality
+        assert state.status == JobStatus.COMPLETED
+        assert state.merged_path.is_file()
+        assert not state.srt_path
+        assert quality["quality_level"] == ("cancelled" if trigger == "user" else "interrupted")
+        assert quality["alignment_progress"]["stage"] == quality["quality_level"]
+        assert quality["subtitle_execution"]["elapsed_seconds"] >= 0
+        assert ("by the user" in state.error_message) == (trigger == "user")
+        assert (state.subtitle_status == SubtitleStatus.PENDING) == (trigger == "shutdown")
+    assert sum(s.subtitle_quality["alignment_progress"].get("progress_percent") == 39
+               for s in states) == 1
+    assert (len(repository.list_recovery_jobs_page()["items"]) == 3) == (trigger == "shutdown")
+    completed = []
+    class Finish:
+        async def generate(self, **kwargs):
+            completed.append(kwargs["job"].id)
+            kwargs["srt_path"].write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+            return SubtitleResult(srt_path=kwargs["srt_path"], source="local_forced_alignment",
+                                  quality={"source_coverage": 1}, message="completed")
+    restarted = JobManager(repository, rest_runner=NoTts(), batch_runner=NoTts(),
+                           subtitle_service=Finish())
+    restarted.start()
+    await restarted._recovery_task
+    for job in jobs:
+        await restarted.wait(job.id)
+    assert sorted(completed) == (sorted(j.id for j in jobs) if trigger == "shutdown" else [])
+    await restarted.stop(grace_period_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_import_thread_finishing_after_cancel_cannot_revive_subtitle(tmp_path, monkeypatch):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST, account_id="local-subtitle")
+    job.input_path.write_text("Hello world.", encoding="utf-8")
+    audio = tmp_path / "audio.wav"
+    write_wav(audio)
+    job.merged_path = audio
+    job.status = JobStatus.COMPLETED
+    repository.save_job(job)
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    from supeiyin.engine import job_manager as module
+    original_validate = module.validate_audio
+    def delayed_validate(path):
+        started.set()
+        assert release.wait(5)
+        return original_validate(path)
+    monkeypatch.setattr(module, "validate_audio", delayed_validate)
+    class NeverRun:
+        async def run(self, *_args):
+            raise AssertionError("TTS must not run")
+        async def generate(self, **_kwargs):
+            raise AssertionError("cancelled import must not align")
+    manager = JobManager(repository, rest_runner=NeverRun(), batch_runner=NeverRun(),
+                         subtitle_service=NeverRun())
+    prepare = manager._prepare_subtitle_import
+    def tracked_prepare(job_id):
+        try:
+            return prepare(job_id)
+        finally:
+            finished.set()
+    monkeypatch.setattr(manager, "_prepare_subtitle_import", tracked_prepare)
+    manager.prepare_subtitle_import(job.id)
+    try:
+        assert await asyncio.to_thread(started.wait, 3), repository.get_job(job.id).error_message
+        manager.cancel(job.id)
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 3)
+    await asyncio.sleep(0)
+    result = repository.get_job(job.id)
+    assert result.subtitle_status == SubtitleStatus.NEEDS_REPAIR
+    assert result.error_code == "SUBTITLE_CANCELLED"
+    assert result.subtitle_quality["quality_level"] == "cancelled"
+    assert repository.list_recovery_jobs_page()["items"] == []
+    await manager.stop(grace_period_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_async_rebuild_from_transient_loop_owns_work_on_manager_loop(tmp_path):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    source = tmp_path / "story.txt"
+    source.write_text("Hello world.", encoding="utf-8")
+    audio = tmp_path / "audio.wav"
+    write_wav(audio)
+    job = repository.get_job(job.id)
+    job.status = JobStatus.COMPLETED
+    job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
+    job.merged_path = audio
+    job.input_snapshot_path = source
+    repository.save_job(job)
+    release = asyncio.Event()
+    observed_loops = []
+
+    class Service:
+        async def generate(self, **_kwargs):
+            observed_loops.append(asyncio.get_running_loop())
+            await release.wait()
+            raise SubtitleGenerationError("test finished")
+
+    manager = JobManager(
+        repository, rest_runner=object(), batch_runner=object(), subtitle_service=Service()
+    )
+    manager.start()
+    await manager.wait(job.id)
+    owner_loop = asyncio.get_running_loop()
+    try:
+        await asyncio.to_thread(lambda: asyncio.run(manager.rebuild_subtitles_async(job.id)))
+        for _ in range(100):
+            if observed_loops:
+                break
+            await asyncio.sleep(0.01)
+        assert observed_loops == [owner_loop]
+    finally:
+        release.set()
+        await manager.stop(grace_period_seconds=0)
 
 
 def test_delete_removes_terminal_job_and_chunks(tmp_path: Path) -> None:

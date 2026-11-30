@@ -500,20 +500,24 @@ class ExternalCommandDownloader:
         run_id = f"{os.getpid()}-{time.monotonic_ns()}-{uuid.uuid4().hex[:8]}"
         part_path = output_path.with_name(f".{output_path.name}.{self.method}.{run_id}.part")
         args = self._args(executable, url, part_path, max_connections=max_connections)
-        try:
-            process = await asyncio.create_subprocess_exec(
+        process = None
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
             )
+        )
+        try:
+            # Keep ownership of a process created concurrently with cancellation.
+            process = await asyncio.shield(spawn_task)
             try:
                 stdout, stderr = await asyncio.wait_for(
                     process.communicate(),
                     timeout=self.timeout_seconds,
                 )
             except TimeoutError as exc:
-                process.kill()
-                await process.communicate()
                 raise NetworkReadError(f"{self.method} timed out") from exc
             if process.returncode != 0:
                 message = (stderr or stdout or b"").decode("utf-8", errors="replace")[-500:]
@@ -523,8 +527,17 @@ class ExternalCommandDownloader:
                 part_path,
                 output_path,
             )
-        except BaseException:
-            part_path.unlink(missing_ok=True)
+        except BaseException as error:
+            try:
+                if process is None:
+                    process = await asyncio.shield(spawn_task)
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                await asyncio.wait_for(process.communicate(), timeout=5)
+            except Exception as cleanup_error:
+                error.add_note(f"external downloader cleanup: {type(cleanup_error).__name__}")
+            await _unlink_best_effort(part_path)
             raise
         return DownloadResult(
             output_path=output_path,

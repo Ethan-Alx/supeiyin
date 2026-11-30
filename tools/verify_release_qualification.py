@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
 REQUIRED_COVERAGE: dict[str, set[str]] = {
     "windows_versions": {"windows_10", "windows_11"},
     "security_software": {"none", "defender", "tencent_pc_manager", "other"},
@@ -63,6 +66,11 @@ def _inside(root: Path, path: Path) -> bool:
     return True
 
 
+def _current_product_version() -> str:
+    manifest = json.loads((ROOT / "version.json").read_text(encoding="utf-8-sig"))
+    return str(manifest["version"])
+
+
 def _load_records(evidence_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     records: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -84,11 +92,13 @@ def _load_records(evidence_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
 def verify_qualification(
     evidence_dir: Path,
     *,
+    expected_product_version: str | None = None,
     expected_build_id: str | None = None,
     expected_git_commit: str | None = None,
     expected_candidate_manifest_sha256: str | None = None,
 ) -> dict[str, object]:
     evidence_dir = Path(evidence_dir).resolve()
+    product_version = expected_product_version or _current_product_version()
     records, failures = _load_records(evidence_dir)
     build_ids: set[str] = set()
     commits: set[str] = set()
@@ -116,7 +126,7 @@ def verify_qualification(
             failures.append("dirty_build_evidence")
         if str(identity.get("build_channel") or "") not in {"rc", "stable"}:
             failures.append("non_rc_build_evidence")
-        if str(identity.get("product_version") or "") != "3.0.0":
+        if str(identity.get("product_version") or "") != product_version:
             failures.append("wrong_product_version")
         if not bool(record.get("passed")):
             failures.append(f"failed_evidence:{evidence_id}")
@@ -204,6 +214,7 @@ def verify_qualification(
         "schema_version": 1,
         "evidence_dir": str(evidence_dir),
         "record_count": len(records),
+        "product_version": product_version,
         "build_id": next(iter(build_ids)) if len(build_ids) == 1 else None,
         "git_commit": next(iter(commits)) if len(commits) == 1 else None,
         "candidate_manifest_sha256": (
@@ -224,12 +235,14 @@ def main() -> int:
     )
     parser.add_argument("--evidence-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--expected-product-version")
     parser.add_argument("--expected-build-id")
     parser.add_argument("--expected-git-commit")
     parser.add_argument("--expected-candidate-manifest-sha256")
     args = parser.parse_args()
     report = verify_qualification(
         args.evidence_dir,
+        expected_product_version=args.expected_product_version,
         expected_build_id=args.expected_build_id,
         expected_git_commit=args.expected_git_commit,
         expected_candidate_manifest_sha256=(

@@ -30,9 +30,7 @@ def test_repository_initializes_versioned_schema_contracts(tmp_path: Path) -> No
     metadata = repository.schema_metadata()
 
     assert metadata["user_version"] == 2030082501
-    migration_ids = {
-        migration["migration_id"] for migration in metadata["migrations"]
-    }
+    migration_ids = {migration["migration_id"] for migration in metadata["migrations"]}
     assert "2030082501_v30_account_command_idempotency" in migration_ids
     assert metadata["migrations"][-1]["status"] == "completed"
     assert metadata["migrations"][-1]["started_at"]
@@ -341,10 +339,13 @@ def test_maintenance_task_survives_restart_and_running_work_is_interrupted(
 
     reopened = Repository(database_path)
     assert reopened.get_maintenance_task("cleanup-1")["status"] == "running"
-    assert reopened.get_maintenance_task_by_request(
-        "cache_cleanup",
-        "request-1",
-    )["id"] == created["id"]
+    assert (
+        reopened.get_maintenance_task_by_request(
+            "cache_cleanup",
+            "request-1",
+        )["id"]
+        == created["id"]
+    )
 
     assert reopened.interrupt_active_maintenance_tasks() == 1
     interrupted = reopened.get_maintenance_task("cleanup-1")
@@ -639,6 +640,77 @@ def test_recover_after_restart_resumes_subtitle_without_requeueing_audio(
     assert recovered.status == JobStatus.COMPLETED
     assert recovered.merged_path == job.merged_path
     assert recovered.subtitle_status == SubtitleStatus.PENDING
+
+
+@pytest.mark.parametrize("state", [JobStatus.RUNNING, JobStatus.PAUSING, JobStatus.CANCELLING])
+def test_restart_recovery_advances_revision_once_and_fences_old_writers(tmp_path, state):
+    repository = Repository(tmp_path / "jobs.db")
+    job = make_running_job()
+    if state != JobStatus.RUNNING:
+        job.transition(state)
+    repository.create_job(job)
+    stale = repository.get_job(job.id)
+    repository.recover_after_process_start()
+    recovered = repository.get_job(job.id)
+    assert recovered.revision == stale.revision + 1
+    repository.recover_after_process_start()
+    again = repository.get_job(job.id)
+    assert again.revision == recovered.revision
+    assert again.updated_at == recovered.updated_at
+    stale.revision += 1
+    with pytest.raises(ConcurrentUpdateError):
+        repository.save_job(stale, expected_revision=stale.persisted_revision)
+    assert repository.get_job(job.id).status == recovered.status
+
+
+def test_shutdown_interruption_advances_revision_only_for_changed_jobs(tmp_path):
+    repository = Repository(tmp_path / "jobs.db")
+    job = repository.create_job(make_running_job())
+    assert repository.mark_active_jobs_interrupted() == 1
+    interrupted = repository.get_job(job.id)
+    assert interrupted.revision == job.revision + 1
+    assert repository.mark_active_jobs_interrupted() == 0
+    assert repository.get_job(job.id).revision == interrupted.revision
+
+
+def test_metadata_save_advances_job_revision_for_summary_and_detail_readers(tmp_path):
+    repository = Repository(tmp_path / "jobs.db")
+    job = repository.create_job(make_running_job())
+    before = job.revision
+    job.subtitle_quality = {"quality_level": "pending", "alignment_progress": {"stage": "layout"}}
+    repository.save_job(job)
+    restored = repository.get_job(job.id)
+    assert restored.revision == before + 1
+    assert job.persisted_revision == restored.revision
+    assert repository.list_jobs_page()["items"][0].revision == restored.revision
+
+
+def test_chunk_count_refresh_advances_revision_only_when_counts_change(tmp_path):
+    repository = Repository(tmp_path / "jobs.db")
+    job = repository.create_job(make_running_job())
+    first = Chunk.from_text(job.id, 1, "First.", "settings")
+    first.status = ChunkStatus.COMPLETED
+    second = Chunk.from_text(job.id, 2, "Second.", "settings")
+    repository.add_chunks(job.id, [first, second])
+    repository.refresh_job_counts(job.id)
+    stale = repository.get_job(job.id)
+    second.status = ChunkStatus.COMPLETED
+    repository.save_chunk(second)
+
+    repository.refresh_job_counts(job.id)
+
+    current = repository.get_job(job.id)
+    assert current.completed_chunks == 2
+    assert current.revision == stale.revision + 1
+    assert repository.list_jobs_page()["items"][0].revision == current.revision
+    repository.refresh_job_counts(job.id)
+    repeated = repository.get_job(job.id)
+    assert repeated.revision == current.revision
+    assert repeated.updated_at == current.updated_at
+    stale.revision += 1
+    with pytest.raises(ConcurrentUpdateError):
+        repository.save_job(stale, expected_revision=stale.persisted_revision)
+    assert repository.get_job(job.id).completed_chunks == 2
 
 
 def test_subtitle_pipeline_metadata_survives_repository_roundtrip(tmp_path: Path) -> None:

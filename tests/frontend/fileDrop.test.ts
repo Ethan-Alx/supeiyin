@@ -13,7 +13,23 @@ import {
 test("drop classifier handles supported extensions case-insensitively", () => {
   assert.equal(classifyDroppedPath("C:\\稿件\\故事.DOCX").kind, "manuscript");
   assert.equal(classifyDroppedPath("C:\\音频\\日本語.FLAC").kind, "audio");
-  assert.equal(classifyDroppedPath("C:\\其他\\archive.zip").kind, "unsupported");
+  assert.equal(classifyDroppedPath("C:\\其他\\archive.zip").kind, "bundle");
+});
+
+test("subtitle ZIP drop selects bundle mode without retaining another manuscript", () => {
+  const decision = decideFileDrop("subtitle", ["D:\\results (19).ZIP"]);
+  assert.deepEqual(decision, { kind: "accept", assignments: { "subtitle-bundle": "D:\\results (19).ZIP" } });
+  if (decision.kind !== "accept") return;
+  const current = { audioPath: "old.mp3", inputPath: "old.txt", inputText: "old source",
+    displayName: "old", importMode: "audio", bundlePath: "", bundleEntryId: "",
+    language: "en-US", outputDir: "D:\\output" };
+  const next = applySubtitleDrop(current, decision.assignments);
+  assert.equal(next.importMode, "bundle");
+  assert.equal(next.bundlePath, "D:\\results (19).ZIP");
+  assert.equal(next.inputText, "");
+  assert.equal(next.inputPath, "");
+  assert.equal(next.outputDir, current.outputDir);
+  assert.equal(decideFileDrop("subtitle", ["D:\\a.zip", "D:\\b.zip"]).kind, "reject");
 });
 
 test("synthesis accepts exactly one manuscript and rejects audio or multiple files", () => {

@@ -51,6 +51,24 @@ impl SidecarLifecycleSupervisor {
             .map(|slot| slot.lock_path.clone())
     }
 
+    /// Retain the identity of an already healthy service without claiming
+    /// ownership of another desktop process's child or identity file.
+    pub(crate) fn attach_existing(&self, lock_path: PathBuf) -> Result<(), String> {
+        let mut slot = self.slot.lock()
+            .map_err(|_| "sidecar lifecycle lock poisoned".to_string())?;
+        if slot.stopping {
+            return Err("sidecar lifecycle is stopping".to_string());
+        }
+        if let Some(current) = &slot.lock_path {
+            if current == &lock_path {
+                return Ok(());
+            }
+            return Err("sidecar lifecycle already references another service".to_string());
+        }
+        slot.lock_path = Some(lock_path);
+        Ok(())
+    }
+
     /// Stops the currently attached Sidecar at most once.
     ///
     /// The slow stop runs outside the mutex. A concurrent second stop observes
@@ -73,11 +91,14 @@ impl SidecarLifecycleSupervisor {
             (slot.child.take(), slot.lock_path.take(), had_owned_state)
         };
 
+        let owns_process = child.is_some();
         if let Some(child) = child.as_mut() {
             (self.stop_child)(child, lock_path.as_ref());
         }
-        if let Some(path) = lock_path.as_ref() {
-            let _ = std::fs::remove_file(path);
+        if owns_process {
+            if let Some(path) = lock_path.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         let mut slot = self
@@ -95,11 +116,14 @@ impl Drop for SidecarLifecycleSupervisor {
             return;
         };
         let lock_path = slot.lock_path.take();
+        let owns_process = slot.child.is_some();
         if let Some(mut child) = slot.child.take() {
             (self.stop_child)(&mut child, lock_path.as_ref());
         }
-        if let Some(path) = lock_path {
-            let _ = std::fs::remove_file(path);
+        if owns_process {
+            if let Some(path) = lock_path {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -113,6 +137,26 @@ mod tests {
     };
 
     static STOP_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn reused_service_retains_identity_without_removing_its_lock() {
+        fn must_not_stop(_: &mut std::process::Child, _: Option<&std::path::PathBuf>) {
+            panic!("a borrowed service must not be terminated");
+        }
+        let path = std::env::temp_dir().join(format!("supeiyin-reused-{}.lock", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"other owner").unwrap();
+        let supervisor = SidecarLifecycleSupervisor::new(must_not_stop);
+        supervisor.attach_existing(path.clone()).unwrap();
+        supervisor.attach_existing(path.clone()).unwrap();
+        assert_eq!(supervisor.lock_path().unwrap(), Some(path.clone()));
+        assert!(supervisor.shutdown_once().unwrap());
+        assert!(path.exists());
+        assert_eq!(supervisor.lock_path().unwrap(), None);
+        supervisor.attach_existing(path.clone()).unwrap();
+        drop(supervisor);
+        assert!(path.exists());
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn stop_test_child(child: &mut std::process::Child, _lock_path: Option<&std::path::PathBuf>) {
         STOP_CALLS.fetch_add(1, Ordering::SeqCst);

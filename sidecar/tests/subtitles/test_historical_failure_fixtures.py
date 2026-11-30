@@ -16,12 +16,7 @@ from supeiyin.subtitles.pipeline import (
 )
 from supeiyin.subtitles.timing_trust import evaluate_timing_trust
 
-FIXTURE = (
-    Path(__file__).resolve().parents[1]
-    / "fixtures"
-    / "historical-subtitle"
-    / "cases.json"
-)
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "historical-subtitle" / "cases.json"
 
 
 def _cases() -> dict[str, dict[str, object]]:
@@ -53,24 +48,22 @@ def _character_timings(text: str, duration_ms: int = 18_000) -> list[RawTiming]:
     ]
 
 
-def test_repeated_english_paragraph_uses_unique_context_and_second_occurrence() -> None:
+def test_omitted_english_repeat_reports_unavailable_time() -> None:
     case = _cases()["en-repeated-paragraph-context"]
     source = str(case["source"])
     timing_text = str(case["timing_text"])
     timings = _word_timings(timing_text, 13_000)
 
-    mapped, confidence = map_timings(
-        source_atoms(source, str(case["language"])),
-        timings,
-        audio_duration_ms=13_000,
-        minimum_confidence=0.5,
-        maximum_unmatched_run=100,
-    )
-
-    timed_the = next(item for item in mapped if item.start_ms == timings[3].start_ms)
-    assert timed_the.atom.text.strip() == "The"
-    assert timed_the.atom.source_start == source.rfind("The package")
-    assert confidence > 0.55
+    with pytest.raises(TimingMappingError, match="no available time") as caught:
+        map_timings(
+            source_atoms(source, str(case["language"])),
+            timings,
+            audio_duration_ms=13_000,
+            minimum_confidence=0.5,
+            maximum_unmatched_run=100,
+        )
+    assert caught.value.diagnostics["mapping_confidence"] > 0.55
+    assert caught.value.diagnostics["repair_window"]["source_end"] <= source.rfind("The package")
 
 
 def test_977_unmatched_run_is_localized_without_claiming_audio_matches() -> None:
@@ -124,12 +117,10 @@ def test_long_japanese_quote_has_no_dangling_boundary() -> None:
     )
 
     assert all(
-        not cue.text.rstrip().endswith(("「", "『", "（", "［", "【"))
-        for cue in document.cues
+        not cue.text.rstrip().endswith(("「", "『", "（", "［", "【")) for cue in document.cues
     )
     assert all(
-        not cue.text.lstrip().startswith(("」", "』", "）", "］", "】"))
-        for cue in document.cues
+        not cue.text.lstrip().startswith(("」", "』", "）", "］", "】")) for cue in document.cues
     )
     assert document.quality.hard_issue_count == 0
     assert normalize_output_text(

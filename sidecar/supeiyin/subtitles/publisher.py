@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from supeiyin.subtitles.pipeline import (
     SubtitlePipeline,
     SubtitlePublicationError,
 )
+from supeiyin.subtitles.timing_store import write_atomic_json
 from supeiyin.subtitles.timing_trust import TimingTrustReport
 
 
@@ -133,21 +135,29 @@ class SubtitlePublisher:
                     validator=self._validate_readable_srt,
                 )
         except SubtitlePublicationError as exc:
-            self._write_failure_report(
-                error=exc,
-                job=job,
-                chunks=chunks,
-                document=document,
-                source=source,
-                timing_candidates=timing_candidates,
-                timing_fallback_reason=timing_fallback_reason,
-                timing_provider_attempts=provider_attempts,
-            )
+            try:
+                self._write_failure_report(
+                    error=exc,
+                    job=job,
+                    chunks=chunks,
+                    document=document,
+                    source=source,
+                    timing_candidates=timing_candidates,
+                    timing_fallback_reason=timing_fallback_reason,
+                    timing_provider_attempts=provider_attempts,
+                )
+            except OSError as report_error:
+                exc.diagnostics["diagnostic_report_error"] = str(report_error)
             raise
         quality = _annotate_gap_chunks(
             _enrich_quality(document.quality.as_dict(), message=message),
             chunks,
         )
+        quality["publication_passed"] = True
+        if document.layout_identity:
+            # Bind retained/published layout evidence to the exact candidate,
+            # profile and layout rules without invalidating acoustic caches.
+            quality["layout_identity"] = dict(document.layout_identity)
         quality["timing_trust"] = (
             final_timing_trust.as_dict()
             if final_timing_trust is not None
@@ -157,9 +167,7 @@ class SubtitlePublisher:
                 "reasons": ["timing trust was not evaluated"],
             }
         )
-        quality["timing_candidates"] = [
-            candidate.as_dict() for candidate in timing_candidates
-        ]
+        quality["timing_candidates"] = [candidate.as_dict() for candidate in timing_candidates]
         quality["timing_fallback_reason"] = timing_fallback_reason
         quality["timing_provider_attempts"] = list(provider_attempts)
         if alignment_details:
@@ -169,12 +177,22 @@ class SubtitlePublisher:
         if isinstance(alignment_runtime, dict):
             quality["alignment_runtime"] = dict(alignment_runtime)
 
-        self._write_quality_report(
-            job=job,
-            source=source,
-            quality=quality,
-            timing_fallback_reason=timing_fallback_reason,
-        )
+        try:
+            self._write_quality_report(
+                job=job,
+                source=source,
+                quality=quality,
+                timing_fallback_reason=timing_fallback_reason,
+            )
+        except OSError as exc:
+            # The validated SRT and publication ledger are already committed.
+            # A diagnostic copy cannot undo that successful user artifact.
+            quality["diagnostic_report_error"] = str(exc)
+            quality["warnings"] = [
+                *quality.get("warnings", []),
+                "Subtitle quality report could not be saved; published SRT remains available",
+            ]
+            quality["quality_level"] = _quality_level(quality)
         return PublishedSubtitle(target_srt_path, quality)
 
     @staticmethod
@@ -207,16 +225,12 @@ class SubtitlePublisher:
                 document.source_text,
                 document.language,
             )
-            parser_cues = [
-                str(value) for value in raw_diagnostics.get("srt_parser_cues", [])
-            ]
+            parser_cues = [str(value) for value in raw_diagnostics.get("srt_parser_cues", [])]
             try:
                 actual_canonical = canonicalize_srt_readback(
                     source_text=document.source_text,
                     language=document.language,
-                    cue_spans=[
-                        (cue.source_start, cue.source_end) for cue in document.cues
-                    ],
+                    cue_spans=[(cue.source_start, cue.source_end) for cue in document.cues],
                     parsed_texts=parser_cues,
                 )
             except ValueError:
@@ -240,31 +254,48 @@ class SubtitlePublisher:
             "error_message": str(error),
             "part_srt_path": raw_diagnostics.get("part_srt_path"),
             "texts": {
-                **source_payload,
-                "publisher_cues_before_write": raw_diagnostics.get(
-                    "publisher_cues_before_write", []
-                ),
-                "srt_parser_cues": raw_diagnostics.get("srt_parser_cues", []),
+                **{name: text[:256] for name, text in source_payload.items()},
+                "publisher_cues_before_write": [
+                    str(value)[:256]
+                    for value in raw_diagnostics.get("publisher_cues_before_write", [])[:20]
+                ],
+                "srt_parser_cues": [
+                    str(value)[:256] for value in raw_diagnostics.get("srt_parser_cues", [])[:20]
+                ],
             },
+            "text_identities": {
+                name: {
+                    "characters": len(text),
+                    "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "truncated": len(text) > 256,
+                }
+                for name, text in source_payload.items()
+            },
+            "diagnostic_limits": {"text_preview_characters": 256, "span_examples": 20},
+            "cue_count": len(document.cues),
+            "timing_source_span_count": len(document.timing_source_spans),
             "coverage_diff": coverage_diff,
             "timing_provider_source_spans": [
                 {
-                    "text": span.text,
+                    "text": span.text[:256],
                     "source_start": span.source_start,
                     "source_end": span.source_end,
                     "start_ms": span.start_ms,
                     "end_ms": span.end_ms,
                 }
-                for span in document.timing_source_spans
-            ] or [
+                for span in document.timing_source_spans[:20]
+            ]
+            or [
                 {
-                    "text": document.source_text[cue.source_start : cue.source_end],
+                    "text": document.source_text[
+                        cue.source_start : min(cue.source_end, cue.source_start + 256)
+                    ],
                     "source_start": cue.source_start,
                     "source_end": cue.source_end,
                     "start_ms": cue.start_ms,
                     "end_ms": cue.end_ms,
                 }
-                for cue in document.cues
+                for cue in document.cues[:20]
             ],
             "cue_source_spans": [
                 {
@@ -272,11 +303,9 @@ class SubtitlePublisher:
                     "source_start": cue.source_start,
                     "source_end": cue.source_end,
                 }
-                for cue in document.cues
+                for cue in document.cues[:20]
             ],
-            "timing_candidates": [
-                candidate.as_dict() for candidate in timing_candidates
-            ],
+            "timing_candidates": [candidate.as_dict() for candidate in timing_candidates],
             "timing_fallback_reason": timing_fallback_reason,
             "timing_provider_attempts": list(timing_provider_attempts),
         }
@@ -285,14 +314,10 @@ class SubtitlePublisher:
             for name, value in {
                 **source_payload,
                 "publisher_cues_before_write": "\n".join(
-                    str(value)
-                    for value in raw_diagnostics.get(
-                        "publisher_cues_before_write", []
-                    )
+                    str(value) for value in raw_diagnostics.get("publisher_cues_before_write", [])
                 ),
                 "srt_parser_cues": "\n".join(
-                    str(value)
-                    for value in raw_diagnostics.get("srt_parser_cues", [])
+                    str(value) for value in raw_diagnostics.get("srt_parser_cues", [])
                 ),
             }.items()
         }
@@ -312,6 +337,7 @@ class SubtitlePublisher:
                     "actual_characters",
                     "first_mismatch",
                     "edit_counts",
+                    "edit_counts_exact",
                     "cause_checks",
                 )
             }
@@ -331,6 +357,10 @@ class SubtitlePublisher:
                 "timing_provider_attempts": list(timing_provider_attempts),
             }
         )
+        # The full originals and rejected SRT remain in their owned artifacts.
+        # Do not copy entire documents into job JSON/API diagnostics as well.
+        for name in ("publisher_cues_before_write", "srt_parser_cues"):
+            error.diagnostics[name] = payload["texts"][name]
 
     @staticmethod
     def _source_text_payload(
@@ -340,9 +370,7 @@ class SubtitlePublisher:
     ) -> dict[str, str]:
         payload: dict[str, object] = {}
         if job.input_snapshot_path:
-            document_path = Path(job.input_snapshot_path).with_name(
-                "source-document.json"
-            )
+            document_path = Path(job.input_snapshot_path).with_name("source-document.json")
             if document_path.is_file():
                 try:
                     loaded = json.loads(document_path.read_text(encoding="utf-8"))
@@ -381,7 +409,4 @@ class SubtitlePublisher:
             "timing_provider_attempts": quality["timing_provider_attempts"],
             "quality": quality,
         }
-        (internal_dir / "subtitle_quality.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_atomic_json(internal_dir / "subtitle_quality.json", payload)

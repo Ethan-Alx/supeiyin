@@ -34,11 +34,10 @@ export function SplitPane({
   const max = 100 - minSecondaryPercent;
 
   useEffect(() => {
-    const saved = Number(window.localStorage.getItem(storageKey));
-    if (Number.isFinite(saved)) {
-      setPrimaryPercent(clamp(saved, min, max));
-    }
-  }, [max, min, storageKey]);
+    const stored = window.localStorage.getItem(storageKey);
+    const saved = stored?.trim() ? Number(stored) : NaN;
+    setPrimaryPercent(clamp(Number.isFinite(saved) ? saved : defaultPrimaryPercent, min, max));
+  }, [defaultPrimaryPercent, max, min, storageKey]);
 
   const commit = (nextValue: number) => {
     const next = clamp(nextValue, min, max);

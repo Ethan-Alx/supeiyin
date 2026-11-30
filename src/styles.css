@@ -397,6 +397,26 @@ button {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.input-row.subtitle-bundle-path {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.subtitle-bundle-preview {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #bfe7df;
+  border-radius: 8px;
+  background: #f2fffc;
+  color: #28534f;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.subtitle-bundle-preview p {
+  margin: 6px 0;
+}
+
 .subtitle-only-note {
   display: grid;
   gap: 4px;
@@ -1294,6 +1314,14 @@ tbody tr:last-child td {
 
 .task-split-pane {
   gap: 0;
+}
+
+.task-split-pane > .split-pane-primary {
+  container: task-list / inline-size;
+}
+
+.task-split-pane .tasks-panel {
+  min-width: 0;
 }
 
 .preflight-summary {
@@ -2558,6 +2586,71 @@ tbody tr:last-child td {
     padding: 0;
     overflow: hidden;
     font-size: 0;
+  }
+}
+
+@container task-list (max-width: 620px) {
+  .tasks-panel .panel-title-row {
+    flex-wrap: wrap;
+  }
+
+  .tasks-panel .task-list-controls {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .tasks-panel .search-field {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  .task-split-pane .tasks-panel table {
+    min-width: 0;
+  }
+
+  .task-split-pane .tasks-panel th,
+  .task-split-pane .tasks-panel td {
+    padding: 4px;
+  }
+
+  .task-split-pane .tasks-panel .col-mode,
+  .task-split-pane .tasks-panel .col-voice {
+    display: none;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .col-name {
+    width: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .col-progress {
+    width: 52px;
+  }
+
+  .task-split-pane .progress-cell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-split-pane .progress-track {
+    display: none;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .col-status {
+    width: 92px;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .col-actions {
+    width: 84px;
+    min-width: 0;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .row-actions {
+    gap: 4px;
+  }
+
+  .page-grid .tasks-panel:not(.compact) .row-actions > button {
+    width: 32px;
+    min-width: 32px;
   }
 }
 

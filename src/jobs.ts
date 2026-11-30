@@ -16,8 +16,9 @@ const ACTIVE_STATUSES = new Set<TtsJob["status"]>([
   "retry_wait"
 ]);
 
-export function isActiveJob(job: Pick<TtsJob, "status">): boolean {
-  return ACTIVE_STATUSES.has(job.status);
+export function isActiveJob(job: Pick<TtsJob, "status" | "subtitle_status">): boolean {
+  return ACTIVE_STATUSES.has(job.status) || (job.status === "completed" &&
+    (job.subtitle_status === "pending" || job.subtitle_status === "generating"));
 }
 
 export function selectVisibleJobs(

@@ -10,4 +10,6 @@ setuptools<82
 wheel
 packaging
 stable-ts==2.19.1
+faster-whisper==1.2.1
+ctranslate2==4.8.2
 python-docx==1.2.0

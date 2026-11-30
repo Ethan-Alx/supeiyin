@@ -1,12 +1,15 @@
 import { FileAudio2, FileText, FolderOpen, Play, RefreshCw } from "lucide-react";
 import type { Dispatch, SetStateAction } from "react";
 
-import type { TtsJob } from "../../types";
+import type { SubtitleBundlePreview, TtsJob } from "../../types";
 import { desktopFileDropHelpText } from "../../fileDrop";
 import { TaskList } from "../tasks/TaskCenter";
 import type { JobAction } from "../tasks/taskUtils";
 
 export interface SubtitleOnlyFormState {
+  importMode: "audio" | "bundle";
+  bundlePath: string;
+  bundleEntryId: string;
   displayName: string;
   audioPath: string;
   inputPath: string;
@@ -24,6 +27,10 @@ export function SubtitleOnlyPage({
   runningCount,
   selectedJobId,
   submitting,
+  bundlePreview,
+  previewingBundle,
+  onPreviewBundle,
+  onChooseBundle,
   onChooseAudio,
   onChooseInput,
   onChooseOutput,
@@ -43,6 +50,10 @@ export function SubtitleOnlyPage({
   runningCount: number;
   selectedJobId: string;
   submitting: boolean;
+  bundlePreview: SubtitleBundlePreview | null;
+  previewingBundle: boolean;
+  onPreviewBundle: () => Promise<void>;
+  onChooseBundle: (directory: boolean) => Promise<void>;
   onChooseAudio: () => Promise<void>;
   onChooseInput: () => Promise<void>;
   onChooseOutput: () => Promise<void>;
@@ -54,13 +65,15 @@ export function SubtitleOnlyPage({
   onSubmit: () => Promise<void>;
   onUpdateJob: (jobId: string, action: JobAction) => Promise<void>;
 }) {
+  const bundleMode = form.importMode === "bundle";
+  const selectedEntry = bundlePreview?.entries.find((entry) => entry.entry_id === form.bundleEntryId);
   return (
     <div className="subtitle-page-grid">
       <section className="workspace-panel task-panel subtitle-only-panel">
         <div className="panel-title-row">
           <div>
             <h1>仅匹配字幕</h1>
-            <p>选择已有音频和原稿，只生成 SRT，不调用 Azure，也不消耗配音字符。</p>
+            <p>可拖入网站下载的 ZIP，直接使用词时间生成字幕；也可导入音频与原稿。</p>
           </div>
           <button
             className="ghost-button"
@@ -73,7 +86,50 @@ export function SubtitleOnlyPage({
         </div>
 
         <div className="form-grid subtitle-only-form">
-          <label className="field span-2 file-drop-zone" data-file-drop-slot="subtitle-audio">
+          <label className="field span-2">
+            <span>输入方式</span>
+            <select value={form.importMode} onChange={(event) => onFormChange((current) => ({
+              ...current, importMode: event.target.value as "audio" | "bundle",
+            }))}>
+              <option value="audio">已有音频与原稿</option>
+              <option value="bundle">配音结果包（复用时间数据）</option>
+            </select>
+          </label>
+          {bundleMode ? <>
+            <label className="field span-2 file-drop-zone" data-file-drop-slot="subtitle-bundle">
+              <span>结果包目录或 ZIP</span>
+              <div className="input-row subtitle-bundle-path">
+                <input value={form.bundlePath} placeholder="包含 summary、音频和时间边界的结果包"
+                  onChange={(event) => onFormChange((current) => ({ ...current, bundlePath: event.target.value }))} />
+                <button type="button" onClick={() => void onChooseBundle(true)}>选目录</button>
+                <button type="button" onClick={() => void onChooseBundle(false)}>选 ZIP</button>
+              </div>
+            </label>
+            <div className="field span-2">
+              <button type="button" className="secondary-button" disabled={previewingBundle || !form.bundlePath.trim()}
+                onClick={() => void onPreviewBundle()}>{previewingBundle ? "正在预检…" : "预检结果包"}</button>
+              <small>先检查文件配对与文稿来源，再选择一项生成字幕。</small>
+            </div>
+            {bundlePreview && <label className="field span-2">
+              <span>选择配音结果</span>
+              <select value={form.bundleEntryId} onChange={(event) => onFormChange((current) => ({
+                ...current, bundleEntryId: event.target.value,
+              }))}>
+                <option value="">请选择一项</option>
+                {bundlePreview.entries.map((entry) => <option key={entry.entry_id} value={entry.entry_id}>
+                  {entry.audio_name} · {(entry.duration_ms / 60000).toFixed(1)} 分钟
+                </option>)}
+              </select>
+            </label>}
+            {selectedEntry && <div className="subtitle-bundle-preview span-2" aria-live="polite">
+              <strong>{selectedEntry.audio_name}</strong>
+              <p>原文来源：{selectedEntry.source_origin === "user_source" ? "你提供的原稿" : selectedEntry.source_origin === "source_required" ? "需要提供原稿" : "合成时提交的文稿"}</p>
+              <p>{selectedEntry.source_preview || "请在下方选择或粘贴原稿，然后重新预检。"}</p>
+              <small>{selectedEntry.source_characters.toLocaleString()} 字 · 词级时间 {selectedEntry.word_count.toLocaleString()} 条 · 句级时间 {selectedEntry.sentence_count.toLocaleString()} 条</small>
+              {selectedEntry.issues.map((issue) => <p role="status" key={issue}>{issue}</p>)}
+              <p>生成时会再次校验原文和时间数据；请核对文稿与音频是否对应。</p>
+            </div>}
+          </> : <label className="field span-2 file-drop-zone" data-file-drop-slot="subtitle-audio">
             <span>音频文件</span>
             <div className="input-row">
               <FileAudio2 size={18} aria-hidden />
@@ -92,10 +148,10 @@ export function SubtitleOnlyPage({
               </button>
             </div>
             <small className="file-drop-help">{desktopFileDropHelpText()}</small>
-          </label>
+          </label>}
 
           <label className="field span-2 file-drop-zone" data-file-drop-slot="subtitle-manuscript">
-            <span>原稿文件</span>
+            <span>{bundleMode ? "原稿文件（可选，优先使用）" : "原稿文件"}</span>
             <div className="input-row">
               <FileText size={18} aria-hidden />
               <input
@@ -195,12 +251,12 @@ export function SubtitleOnlyPage({
         <div className="action-row">
           <button
             className="primary-button"
-            disabled={submitting}
+            disabled={submitting || (bundleMode && !selectedEntry?.can_relayout)}
             onClick={() => void onSubmit()}
             type="button"
           >
             <Play size={18} fill="currentColor" aria-hidden />
-            {submitting ? "正在提交…" : "开始匹配字幕"}
+            {submitting ? "正在提交…" : bundleMode ? "使用时间数据生成字幕" : "开始匹配字幕"}
           </button>
           <button
             className="secondary-button"
@@ -213,9 +269,10 @@ export function SubtitleOnlyPage({
         </div>
 
         <div className="subtitle-only-note">
-          <strong>运行逻辑</strong>
+          <strong>字幕生成方式</strong>
           <span>
-            软件会用本地 forced alignment 按原稿匹配音频时间，输出 SRT；如果环境缺失，会先自动准备字幕运行环境。
+            {bundleMode ? "复用结果包里的词级时间完成断句和排版，经过质量检查后保存字幕。修改结果包或原稿后需要重新预检。"
+              : "软件会在本地按原稿匹配音频时间；首次使用可能需要准备字幕运行环境。"}
           </span>
         </div>
       </section>

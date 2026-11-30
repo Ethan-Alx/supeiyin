@@ -70,12 +70,14 @@ export function isSubtitleOnlyJob(job: TtsJob): boolean {
   return (
     job.job_kind === "subtitle_only" ||
     job.account_id === "local-subtitle" ||
-    job.voice.short_name === "local-subtitle-only"
+    job.voice?.short_name === "local-subtitle-only"
   );
 }
 
 export function jobStatusLabel(job: TtsJob): string {
   if (isSubtitleOnlyJob(job)) {
+    if (job.subtitle_quality?.quality_level === "cancelled") return "字幕已取消";
+    if (job.subtitle_quality?.quality_level === "interrupted") return "字幕已中断";
     if (job.subtitle_status === "generating") return "字幕匹配中";
     if (job.subtitle_status === "completed") return "字幕已完成";
     if (job.subtitle_status === "needs_repair") return "字幕待修复";
@@ -178,6 +180,14 @@ export function queueAgeSeconds(job: TtsJob, nowMs = Date.now()): number | null 
 }
 
 export function queueSummary(job: TtsJob, nowMs = Date.now()): string {
+  if (isSubtitleOnlyJob(job)) {
+    const level = job.subtitle_quality?.quality_level;
+    if (level === "cancelled") return "字幕已取消 · 已退出队列";
+    if (level === "interrupted") return job.subtitle_status === "pending"
+      ? "字幕已中断 · 服务恢复后继续" : "字幕已中断 · 等待修复";
+    if (job.subtitle_status === "needs_repair") return "字幕待修复 · 当前未排队";
+    if (job.subtitle_status === "completed") return "字幕已完成";
+  }
   const reason = job.queue?.queue_reason ?? (job.status === "queued" ? "accepted" : "-");
   const parts = [queueReasonLabels[reason] ?? reason];
   const age = queueAgeSeconds(job, nowMs);

@@ -1,10 +1,49 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
+from supeiyin.text.ingest import read_document
 from supeiyin.usage.billing import estimate_billable_characters
+
+
+def read_saved_subtitle_source(
+    snapshot_path: Path | None, subtitle_source_path: Path | None,
+) -> str | None:
+    """Resolve the text whose offsets subtitle mapping and repair windows use.
+
+    A saved SourceDocument owns the subtitle representation independently of
+    speech/alignment text. Legacy snapshots precede mutable external files.
+    None means the caller must use its existing legacy fallback.
+    """
+    if snapshot_path:
+        document_path = Path(snapshot_path).with_name("source-document.json")
+        if document_path.is_file():
+            try:
+                payload = json.loads(document_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise ValueError("source document snapshot cannot be read") from error
+            if not isinstance(payload, dict) or not isinstance(payload.get("subtitle_text"), str):
+                raise ValueError("source document snapshot has no valid subtitle text")
+            for representation in ("raw", "speech", "subtitle", "alignment"):
+                expected = payload.get(f"{representation}_sha256")
+                if expected is None:
+                    continue  # Older snapshots did not record every representation hash.
+                text = payload.get(f"{representation}_text")
+                if not isinstance(text, str) or hashlib.sha256(
+                    text.encode("utf-8")
+                ).hexdigest() != expected:
+                    raise ValueError(
+                        f"source document snapshot {representation} identity mismatch"
+                    )
+            return payload["subtitle_text"]
+    for path in (snapshot_path, subtitle_source_path):
+        if path and Path(path).is_file():
+            return read_document(Path(path))
+    return None
 
 
 @dataclass(frozen=True, slots=True)

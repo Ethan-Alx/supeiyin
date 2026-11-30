@@ -20,7 +20,24 @@ def apply_subtitle_failure_diagnostics(
 ) -> None:
     """Apply the same failed-publication metadata to every orchestration path."""
 
-    job.subtitle_quality = diagnostics
+    # Import identity belongs to the input, not to an individual failed attempt.
+    previous = job.subtitle_quality or {}
+    provenance = previous.get("timing_bundle")
+    progress = previous.get("alignment_progress") or {}
+    diagnostics = dict(diagnostics or {})
+    diagnostics.setdefault("quality_level", "needs_repair")
+    execution = progress.get("subtitle_execution") or previous.get("subtitle_execution")
+    if execution and "subtitle_execution" not in diagnostics:
+        diagnostics["subtitle_execution"] = dict(execution)
+    if progress:
+        diagnostics["alignment_progress"] = {
+            **progress, "stage": "failed", "event": "failed",
+            "message": "字幕处理未完成，请查看错误信息。",
+        }
+    job.subtitle_quality = (
+        {**(diagnostics or {}), "timing_bundle": provenance}
+        if isinstance(provenance, dict) else diagnostics
+    )
     job.subtitle_source = _optional_text(diagnostics, "subtitle_source")
     job.subtitle_timing_source = (
         _optional_text(diagnostics, "timing_source")

@@ -5,7 +5,7 @@ import difflib
 import os
 import re
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from supeiyin.media.atomic import atomic_replace
@@ -21,6 +21,7 @@ from supeiyin.subtitles.display_width import (
     visual_width,
 )
 from supeiyin.subtitles.language_units import LanguageUnit
+from supeiyin.subtitles.layout_identity import layout_identity
 from supeiyin.subtitles.layout_profiles import (
     DEFAULT_DISPLAY_PROFILE,
     SubtitleDisplayProfile,
@@ -50,6 +51,14 @@ class TimingMappingError(ValueError):
 
 class SubtitlePublicationError(ValueError):
     """Raised when an SRT cannot pass atomic write/readback publication gates."""
+
+    def __init__(self, message: str, *, diagnostics: dict[str, object]) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+class SubtitleLayoutError(ValueError):
+    """A source layout failure that must not invalidate acoustic timing."""
 
     def __init__(self, message: str, *, diagnostics: dict[str, object]) -> None:
         super().__init__(message)
@@ -143,6 +152,7 @@ class SubtitleDocument:
     cues: tuple[SubtitleCue, ...]
     quality: SubtitleQuality
     timing_source_spans: tuple[TimingSourceSpan, ...] = ()
+    layout_identity: dict[str, object] = field(default_factory=dict)
 
 
 CueProfile = LanguageProfile
@@ -248,8 +258,8 @@ _BAD_NEXT = {
     "es": {"de", "del", "la", "las", "los", "o", "para", "por", "que", "y"},
     "de": {"aber", "als", "der", "die", "das", "oder", "und", "von", "zu"},
 }
-_OPENING = frozenset('“‘「『«¿¡([{【［')
-_CLOSING = frozenset('”’」』»?!.,;:，。！？；：、)]}】］')
+_OPENING = frozenset("“‘「『«¿¡([{【［")
+_CLOSING = frozenset("”’」』»?!.,;:，。！？；：、)]}】］")
 _GERMAN_OPENING = frozenset("„‚«")
 _GERMAN_CLOSING = frozenset("“‘»")
 _JAPANESE_FORBIDDEN_START = frozenset(
@@ -275,11 +285,19 @@ def _abbreviations_for(root: str) -> set[str]:
 
 
 def _opening_for(root: str) -> frozenset[str]:
-    return _OPENING | _GERMAN_OPENING if root == "de" else _OPENING
+    if root == "de":
+        # German low-opening/high-closing quotes conflict with the English
+        # meaning of “ and ‘.  Unioning both sets makes every correctly closed
+        # German quotation look like a dangling opener and can merge all
+        # following cues into one enormous subtitle.
+        return (_OPENING - _GERMAN_CLOSING) | _GERMAN_OPENING
+    return _OPENING
 
 
 def _closing_for(root: str) -> frozenset[str]:
-    return _CLOSING | _GERMAN_CLOSING if root == "de" else _CLOSING
+    if root == "de":
+        return (_CLOSING - _GERMAN_OPENING) | _GERMAN_CLOSING
+    return _CLOSING
 
 
 def normalize_output_text(text: str, language: str) -> str:
@@ -299,8 +317,7 @@ def _canonical_characters(text: str) -> str:
 
 def _is_variation_or_combining(character: str) -> bool:
     return bool(
-        unicodedata.combining(character)
-        or "VARIATION SELECTOR" in unicodedata.name(character, "")
+        unicodedata.combining(character) or "VARIATION SELECTOR" in unicodedata.name(character, "")
     )
 
 
@@ -395,6 +412,90 @@ def map_timings(
     return list(mapping.timed_atoms), mapping.confidence
 
 
+def _missing_timing_windows(atoms, timings, source_owners, timing_owners,
+                            matched_pairs, unmatched, duration):
+    """Locate bounded repairs using whole observed anchors, never guessed times.
+
+    Emit the largest holes first, in batches of at most sixteen. Revalidation
+    after a batch can reveal the next holes; unrelated accepted anchors stay put.
+    """
+    import bisect
+
+    if not matched_pairs or not unmatched or any(
+        t.start_ms < 0 or t.end_ms <= t.start_ms or t.end_ms > duration for t in timings
+    ) or any(a.start_ms > b.start_ms for a, b in zip(timings, timings[1:])):
+        return []
+    spans = {}
+    for source_position, timing_position in matched_pairs:
+        index = timing_owners[timing_position]
+        atom = atoms[source_owners[source_position]]
+        old = spans.get(index, (atom.source_start, atom.source_end))
+        spans[index] = (min(old[0], atom.source_start), max(old[1], atom.source_end))
+    positions = [s for s, _ in matched_pairs]
+    runs = []
+    for position in unmatched:
+        if runs and position == runs[-1][-1] + 1:
+            runs[-1].append(position)
+        else:
+            runs.append([position])
+    windows = []
+    for run in sorted(runs, key=lambda r: (-len(r), r[0])):
+        before = bisect.bisect_left(positions, run[0]) - 1
+        after = bisect.bisect_right(positions, run[-1])
+        left = timing_owners[matched_pairs[max(0, before)][1]]
+        right = timing_owners[matched_pairs[min(len(matched_pairs)-1, after)][1]]
+        # Two seconds of observed context on each side, with whole source atoms.
+        left_time, right_time = timings[left].start_ms - 2000, timings[right].end_ms + 2000
+        while left > 0 and timings[left - 1].start_ms >= left_time:
+            left -= 1
+        while right + 1 < len(timings) and timings[right + 1].end_ms <= right_time:
+            right += 1
+        source_start = min(spans[i][0] for i in range(left, right+1) if i in spans)
+        source_end = max(spans[i][1] for i in range(left, right+1) if i in spans)
+        # Expand both coordinate systems together when an atom or anchor crosses
+        # the proposed edge. Otherwise the merge would remove unrelated words.
+        for _ in range(32):
+            audio_start = timings[left].start_ms
+            audio_end = max(t.end_ms for t in timings[left:right+1])
+            old = (left, right, source_start, source_end)
+            while left > 0 and (timings[left-1].end_ms > audio_start or
+                    left-1 in spans and spans[left-1][1] > source_start):
+                left -= 1
+            while right+1 < len(timings) and (timings[right+1].start_ms < audio_end or
+                    right+1 in spans and spans[right+1][0] < source_end):
+                right += 1
+            source_start = min(source_start, *(spans[i][0] for i in range(left,right+1) if i in spans))
+            source_end = max(source_end, *(spans[i][1] for i in range(left,right+1) if i in spans))
+            if old == (left, right, source_start, source_end):
+                break
+        else:
+            continue
+        if before < 0 or left == 0:
+            source_start, audio_start = 0, 0
+        if after == len(matched_pairs) or right == len(timings)-1:
+            source_end, audio_end = atoms[-1].source_end, duration
+        if not (0 <= audio_start < audio_end <= duration and audio_end-audio_start <= 60000):
+            continue
+        item = dict(sequence=1, source_start=source_start, source_end=source_end,
+                    audio_start_ms=audio_start, audio_end_ms=audio_end)
+        overlaps = [w for w in windows if
+            w["audio_start_ms"] < audio_end and audio_start < w["audio_end_ms"] or
+            w["source_start"] < source_end and source_start < w["source_end"]]
+        if overlaps:
+            merged = dict(item)
+            for w in overlaps:
+                for key in ("audio_start_ms", "source_start"):
+                    merged[key] = min(merged[key], w[key])
+                for key in ("audio_end_ms", "source_end"):
+                    merged[key] = max(merged[key], w[key])
+            if merged["audio_end_ms"]-merged["audio_start_ms"] > 60000:
+                continue
+            windows = [w for w in windows if w not in overlaps] + [merged]
+        elif len(windows) < 16:
+            windows.append(item)
+    return sorted(windows, key=lambda w: w["source_start"])
+
+
 def _map_timings(
     atoms: list[SourceAtom],
     timings: list[RawTiming],
@@ -423,10 +524,21 @@ def _map_timings(
     )
     matched_source_positions: set[int] = set()
     for source_position, timing_position in matched_pairs:
-        atom_anchor_indexes[source_owners[source_position]].add(
-            timing_owners[timing_position]
-        )
+        atom_anchor_indexes[source_owners[source_position]].add(timing_owners[timing_position])
         matched_source_positions.add(source_position)
+
+    def anchor_source_span(indexes: set[int]) -> tuple[int, int]:
+        # A timing anchor may own many source atoms. Repairing its audio must
+        # include that entire source span, not only the nearest atom.
+        owners = [
+            source_owners[source_position]
+            for source_position, timing_position in matched_pairs
+            if timing_owners[timing_position] in indexes
+        ]
+        if not owners:
+            return 0, atoms[-1].source_end
+        return atoms[min(owners)].source_start, atoms[max(owners)].source_end
+
     confidence = len(matched_source_positions) / len(source_canonical)
     unmatched_positions = [
         position
@@ -435,6 +547,7 @@ def _map_timings(
     ]
     first_unmatched = unmatched_positions[0] if unmatched_positions else None
     if confidence < minimum_confidence:
+        source_audio_mismatch_likely = confidence < 0.5 and first_unmatched == 0
         raise TimingMappingError(
             f"timing mapping confidence {confidence:.4f} below required "
             f"{minimum_confidence:.4f}; first unmatched canonical source offset "
@@ -443,15 +556,29 @@ def _map_timings(
                 "failure_kind": "low_mapping_confidence",
                 "mapping_confidence": confidence,
                 "minimum_confidence": minimum_confidence,
+                "repair_windows": _missing_timing_windows(
+                    atoms, timings, source_owners, timing_owners, matched_pairs,
+                    unmatched_positions, audio_duration_ms,
+                ) if confidence >= 0.8 else [],
                 "first_unmatched_canonical_offset": first_unmatched,
                 "source_canonical_characters": len(source_canonical),
                 "timing_canonical_characters": len(timing_canonical),
                 "requires_audio_verification": True,
-                "cause_candidates": [
-                    "algorithmic_alignment_ambiguity",
-                    "normalization_difference",
-                    "source_audio_mismatch",
-                ],
+                "cause_candidates": (
+                    [
+                        "source_audio_mismatch",
+                        "audio_content_unintelligible",
+                        "algorithmic_alignment_ambiguity",
+                    ]
+                    if source_audio_mismatch_likely
+                    else [
+                        "algorithmic_alignment_ambiguity",
+                        "normalization_difference",
+                        "source_audio_mismatch",
+                    ]
+                ),
+                "retry_same_input": True,
+                "required_action": "",
             },
         )
     longest_unmatched_run = 0
@@ -473,11 +600,7 @@ def _map_timings(
         run_start = longest_unmatched_start if longest_unmatched_start is not None else 0
         run_end = min(len(source_canonical), run_start + longest_unmatched_run)
         left_pair = next(
-            (
-                pair
-                for pair in reversed(matched_pairs)
-                if pair[0] < run_start
-            ),
+            (pair for pair in reversed(matched_pairs) if pair[0] < run_start),
             None,
         )
         right_pair = next(
@@ -490,14 +613,22 @@ def _map_timings(
             "sequence": 1,
             "source_start": first_atom.source_start,
             "source_end": last_atom.source_end,
-            "left_anchor_end_ms": (
-                timings[timing_owners[left_pair[1]]].end_ms if left_pair else 0
-            ),
+            "left_anchor_end_ms": (timings[timing_owners[left_pair[1]]].end_ms if left_pair else 0),
             "right_anchor_start_ms": (
-                timings[timing_owners[right_pair[1]]].start_ms
-                if right_pair
-                else audio_duration_ms
+                timings[timing_owners[right_pair[1]]].start_ms if right_pair else audio_duration_ms
             ),
+            "context_source_start": anchor_source_span({timing_owners[left_pair[1]]})[0]
+            if left_pair
+            else 0,
+            "context_source_end": anchor_source_span({timing_owners[right_pair[1]]})[1]
+            if right_pair
+            else atoms[-1].source_end,
+            "context_audio_start_ms": timings[timing_owners[left_pair[1]]].start_ms
+            if left_pair
+            else 0,
+            "context_audio_end_ms": timings[timing_owners[right_pair[1]]].end_ms
+            if right_pair
+            else audio_duration_ms,
         }
         raise TimingMappingError(
             "timing mapping contains a continuous unmatched source run "
@@ -541,21 +672,68 @@ def _map_timings(
                 "requires_audio_verification": True,
             },
         )
+    checked_gaps: set[tuple[int | None, int | None]] = set()
     for index in range(len(atoms)):
         if starts[index] is not None:
             continue
-        left = next((item for item in range(index - 1, -1, -1) if ends[item] is not None), None)
-        right = next(
-            (item for item in range(index + 1, len(atoms)) if starts[item] is not None),
-            None,
-        )
+        # Interpolated atoms are not timing evidence. Use the original trusted
+        # neighbors for every atom in the gap, including its repair context.
+        position = bisect.bisect_left(timed_indexes, index)
+        left = timed_indexes[position - 1] if position else None
+        right = timed_indexes[position] if position < len(timed_indexes) else None
         left_time = int(ends[left]) if left is not None else 0
         right_time = int(starts[right]) if right is not None else audio_duration_ms
+        missing_start = left + 1 if left is not None else 0
+        missing_end = right if right is not None else len(atoms)
         left_position = atoms[left].source_end if left is not None else 0
-        right_position = (
-            atoms[right].source_start if right is not None else atoms[-1].source_end
-        )
+        right_position = atoms[right].source_start if right is not None else atoms[-1].source_end
         span = max(1, right_position - left_position)
+        gap_key = (left, right)
+        infeasible = False
+        if gap_key not in checked_gaps:
+            checked_gaps.add(gap_key)
+            for missing in atoms[missing_start:missing_end]:
+                if not canonicalize_timing_text(missing.text):
+                    continue
+                proposed_start = round(
+                    (right_time - left_time) * (missing.source_start - left_position) / span
+                )
+                proposed_end = round(
+                    (right_time - left_time) * (missing.source_end - left_position) / span
+                )
+                if proposed_end <= proposed_start:
+                    infeasible = True
+                    break
+        if infeasible:
+            raise TimingMappingError(
+                "timing mapping has missing source words with no available time "
+                "at millisecond resolution",
+                diagnostics={
+                    "failure_kind": "unavailable_timing_gap",
+                    "mapping_confidence": confidence,
+                    "first_unmatched_canonical_offset": first_unmatched,
+                    "longest_unmatched_run": longest_unmatched_run,
+                    "available_duration_ms": right_time - left_time,
+                    "requires_audio_verification": True,
+                    "repair_window": {
+                        "sequence": 1,
+                        "source_start": atoms[missing_start].source_start,
+                        "source_end": atoms[missing_end - 1].source_end,
+                        "left_anchor_end_ms": left_time,
+                        "right_anchor_start_ms": right_time,
+                        "context_source_start": anchor_source_span(atom_anchor_indexes[left])[0]
+                        if left is not None
+                        else 0,
+                        "context_source_end": anchor_source_span(atom_anchor_indexes[right])[1]
+                        if right is not None
+                        else atoms[-1].source_end,
+                        "context_audio_start_ms": int(starts[left]) if left is not None else 0,
+                        "context_audio_end_ms": int(ends[right])
+                        if right is not None
+                        else audio_duration_ms,
+                    },
+                },
+            )
         start_ratio = max(0, atoms[index].source_start - left_position) / span
         end_ratio = max(0, atoms[index].source_end - left_position) / span
         starts[index] = left_time + round((right_time - left_time) * start_ratio)
@@ -737,11 +915,11 @@ def _bounded_gap_matches(
 def _display_text(text: str, language: str) -> str:
     value = str(text or "")
     if "\n" in value or "\r" in value:
-        lines = [
-            _normalize_fragment(line, language).strip()
-            for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-            if _normalize_fragment(line, language).strip()
-        ]
+        lines = []
+        for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            normalized = _normalize_fragment(line, language).strip()
+            if normalized:
+                lines.append(normalized)
         return "\n".join(lines)
     return _normalize_fragment(value, language).strip()
 
@@ -778,16 +956,11 @@ def _split_overlong_cjk_atoms(
             if group_half_units and group_half_units + cluster_half_units > half_unit_limit:
                 boundary = cluster_start
                 if root == "ja":
-                    while (
-                        boundary > group_start
-                        and (
-                            fragment[group_start:boundary].rstrip().endswith(
-                                tuple(_JAPANESE_FORBIDDEN_END)
-                            )
-                            or fragment[boundary:].lstrip().startswith(
-                                tuple(_JAPANESE_FORBIDDEN_START)
-                            )
-                        )
+                    while boundary > group_start and (
+                        fragment[group_start:boundary]
+                        .rstrip()
+                        .endswith(tuple(_JAPANESE_FORBIDDEN_END))
+                        or fragment[boundary:].lstrip().startswith(tuple(_JAPANESE_FORBIDDEN_START))
                     ):
                         previous = next(
                             (
@@ -832,9 +1005,7 @@ def _split_overlong_cjk_atoms(
                         text=group_text,
                         source_start=timed.atom.source_start + group_start,
                         source_end=timed.atom.source_start + group_end,
-                        paragraph_before=(
-                            timed.atom.paragraph_before and group_index == 0
-                        ),
+                        paragraph_before=(timed.atom.paragraph_before and group_index == 0),
                     ),
                     start_ms,
                     max(start_ms + 1, end_ms),
@@ -863,9 +1034,7 @@ def _is_korean_emergency_boundary(
     word = source_text[start:end]
     if _display_width(word, language) <= display_profile.line_width(language):
         return False
-    return boundary - start in {
-        cluster_end for _cluster_start, cluster_end in grapheme_spans(word)
-    }
+    return boundary - start in {cluster_end for _cluster_start, cluster_end in grapheme_spans(word)}
 
 
 def _last_word(text: str) -> str:
@@ -880,7 +1049,7 @@ def _first_word(text: str) -> str:
 
 def _boundary_level(text: str) -> int:
     stripped = text.rstrip()
-    while stripped and stripped[-1] in '”’」』»)]}】］':
+    while stripped and stripped[-1] in "”’」』»)]}】］":
         stripped = stripped[:-1].rstrip()
     if stripped.endswith((".", "!", "?", "。", "！", "？")):
         return 3
@@ -928,11 +1097,7 @@ def _legal_boundary(atoms: list[TimedAtom], end: int, root: str) -> bool:
         if next_text.lstrip().startswith(tuple(_JAPANESE_FORBIDDEN_START)):
             return False
     abbreviations = _abbreviations_for(root)
-    return not (
-        root in {"de", "en", "es"}
-        and _last_word(current) in abbreviations
-        and next_text
-    )
+    return not (root in {"de", "en", "es"} and _last_word(current) in abbreviations and next_text)
 
 
 def _crosses_paragraph(atoms: list[TimedAtom], start: int, end: int) -> bool:
@@ -944,17 +1109,14 @@ def _candidate_cost(
     start: int,
     end: int,
     *,
-    source_text: str,
+    text: str,
+    length: float,
+    next_text: str,
     language: str,
     profile: CueProfile,
     display_profile: SubtitleDisplayProfile,
 ) -> float:
     root = _language_root(language)
-    text = _display_text(
-        source_text[atoms[start].atom.source_start : atoms[end].atom.source_end],
-        language,
-    )
-    length = _display_width(text, language)
     target_max = profile.target_max * max(1, display_profile.max_lines)
     preferred_max = _preferred_char_limit(profile, display_profile, language)
     if profile.target_min <= length <= target_max:
@@ -976,9 +1138,6 @@ def _candidate_cost(
     level = _boundary_level(text)
     cost -= {0: 0, 1: 45, 2: 80, 3: 150}[level]
     last_word = _last_word(text)
-    next_text = (
-        _display_text(atoms[end + 1].atom.text, language) if end + 1 < len(atoms) else ""
-    )
     if last_word in _WEAK_ENDINGS.get(root, set()) and level < 3:
         cost += 100
     if _first_word(next_text) in _BAD_NEXT.get(root, set()) and level < 3:
@@ -1005,31 +1164,39 @@ def _segment(
     profile = _PROFILES.get(root, _DEFAULT_PROFILE)
     candidate_limit = _candidate_char_limit(profile, display_profile, language)
     count = len(atoms)
+    atom_display = [_display_text(item.atom.text, language) for item in atoms]
+    legal_boundaries = [_legal_boundary(atoms, index, root) for index in range(count)]
     best_cost = [float("inf")] * (count + 1)
     best_next: list[int | None] = [None] * (count + 1)
     best_cost[count] = 0.0
     for start in range(count - 1, -1, -1):
         for end in range(start, count):
-            if _crosses_paragraph(atoms, start, end):
+            if end > start and atoms[end].atom.paragraph_before:
                 break
             text = _display_text(
                 source_text[atoms[start].atom.source_start : atoms[end].atom.source_end],
                 language,
             )
-            length = _display_width(text, language)
+            length = visual_width(text, language)
             single_atom = start == end
             if length > candidate_limit and not single_atom:
                 break
             duration_ms = atoms[end].end_ms - atoms[start].start_ms
             if duration_ms > _MAX_CUE_MS and not single_atom:
                 break
-            if end + 1 < count and not _legal_boundary(atoms, end, root):
+            if end + 1 < count and not legal_boundaries[end]:
+                continue
+            # ASCII quotes are ambiguous in isolation. Check the complete
+            # candidate with the same rule as the final publication gate.
+            if end + 1 < count and _ends_with_opening(text, root):
                 continue
             cost = _candidate_cost(
                 atoms,
                 start,
                 end,
-                source_text=source_text,
+                text=text,
+                length=length,
+                next_text=atom_display[end + 1] if end + 1 < count else "",
                 language=language,
                 profile=profile,
                 display_profile=display_profile,
@@ -1096,8 +1263,7 @@ def _merge_short_cues(
             allow_cross_paragraph or not _cue_has_paragraph_before(cue, source_text)
         )
         can_merge_next = cursor + 1 < len(merged) and (
-            allow_cross_paragraph
-            or not _cue_has_paragraph_before(merged[cursor + 1], source_text)
+            allow_cross_paragraph or not _cue_has_paragraph_before(merged[cursor + 1], source_text)
         )
         if can_merge_previous:
             candidate = _merge_cue_pair(
@@ -1141,9 +1307,7 @@ def _merge_short_cues(
             cursor += 1
             continue
         within_limit = [
-            item
-            for item in candidates
-            if _display_width(item[2].text, language) <= candidate_limit
+            item for item in candidates if _display_width(item[2].text, language) <= candidate_limit
         ]
         if not within_limit:
             rebalanced = None
@@ -1172,6 +1336,8 @@ def _merge_short_cues(
                 merged[replace_at : replace_at + 2] = list(rebalanced)
                 cursor = replace_at + 2
                 continue
+            cursor += 1
+            continue
         else:
             candidates = within_limit
         _cost, replace_at, candidate = min(candidates, key=lambda item: item[0])
@@ -1239,15 +1405,72 @@ def _merge_remaining_flash_cues(
         if not candidates:
             cursor += 1
             continue
-        if _language_root(language) in {"ja", "ko"}:
-            candidates = [
-                item
-                for item in candidates
-                if _display_width(item[2].text, language) <= candidate_limit
-            ]
-        if not candidates:
+        within_limit = [
+            item for item in candidates if _display_width(item[2].text, language) <= candidate_limit
+        ]
+        if not within_limit:
+            rebalanced_candidates: list[tuple[float, int, tuple[SubtitleCue, SubtitleCue]]] = []
+            if cursor > 0:
+                rebalanced = _rebalance_cue_pair(
+                    merged[cursor - 1],
+                    cue,
+                    source_text=source_text,
+                    language=language,
+                    profile=profile,
+                    display_profile=display_profile,
+                )
+                if rebalanced is not None:
+                    rebalanced_candidates.append(
+                        (
+                            sum(
+                                _merge_candidate_cost(
+                                    item,
+                                    language,
+                                    profile,
+                                    display_profile=display_profile,
+                                )
+                                for item in rebalanced
+                            ),
+                            cursor - 1,
+                            rebalanced,
+                        )
+                    )
+            if cursor + 1 < len(merged):
+                rebalanced = _rebalance_cue_pair(
+                    cue,
+                    merged[cursor + 1],
+                    source_text=source_text,
+                    language=language,
+                    profile=profile,
+                    display_profile=display_profile,
+                )
+                if rebalanced is not None:
+                    rebalanced_candidates.append(
+                        (
+                            sum(
+                                _merge_candidate_cost(
+                                    item,
+                                    language,
+                                    profile,
+                                    display_profile=display_profile,
+                                )
+                                for item in rebalanced
+                            ),
+                            cursor,
+                            rebalanced,
+                        )
+                    )
+            if rebalanced_candidates:
+                _cost, replace_at, rebalanced = min(
+                    rebalanced_candidates,
+                    key=lambda item: item[0],
+                )
+                merged[replace_at : replace_at + 2] = list(rebalanced)
+                cursor = max(0, replace_at - 1)
+                continue
             cursor += 1
             continue
+        candidates = within_limit
 
         _cost, replace_at, candidate = min(
             candidates,
@@ -1296,9 +1519,7 @@ def _rebalance_cue_pair(
             or _display_width(right_text, language) > candidate_limit
         ):
             continue
-        if left_text.endswith(tuple(_opening_for(root))) or right_text.startswith(
-            tuple(_closing_for(root))
-        ):
+        if _ends_with_opening(left_text, root) or _starts_with_closing(right_text, root):
             continue
         abbreviations = _abbreviations_for(root)
         if root in {"de", "en", "es"} and _last_word(left_text) in abbreviations:
@@ -1384,9 +1605,7 @@ def _optimize_timeline(cues: list[SubtitleCue], audio_duration_ms: int) -> list[
             continue
         previous_end = optimized[index - 1].end_ms if index else 0
         next_start = (
-            optimized[index + 1].start_ms
-            if index + 1 < len(optimized)
-            else audio_duration_ms
+            optimized[index + 1].start_ms if index + 1 < len(optimized) else audio_duration_ms
         )
         start_ms = max(previous_end, min(cue.start_ms, next_start - _MIN_CUE_MS))
         end_ms = min(
@@ -1501,8 +1720,10 @@ def _starts_with_closing(text: str, root: str) -> bool:
     stripped = text.lstrip()
     if not stripped:
         return False
-    return stripped[0] in _closing_for(root) or stripped[0] in _ASCII_CLOSING or (
-        root == "ja" and stripped[0] in _JAPANESE_FORBIDDEN_START
+    return (
+        stripped[0] in _closing_for(root)
+        or stripped[0] in _ASCII_CLOSING
+        or (root == "ja" and stripped[0] in _JAPANESE_FORBIDDEN_START)
     )
 
 
@@ -1510,14 +1731,16 @@ def _ends_with_opening(text: str, root: str) -> bool:
     stripped = text.rstrip()
     if not stripped:
         return False
-    if stripped[-1] in {"\"", "'"}:
+    if stripped[-1] in {'"', "'"}:
         quote_count = stripped.count(stripped[-1])
         if quote_count % 2 == 0:
             return False
         previous = stripped[-2] if len(stripped) >= 2 else ""
         return not previous or previous.isspace() or previous in ",:;([{"
-    return stripped[-1] in _opening_for(root) or stripped[-1] in _ASCII_OPENING or (
-        root == "ja" and stripped[-1] in _JAPANESE_FORBIDDEN_END
+    return (
+        stripped[-1] in _opening_for(root)
+        or stripped[-1] in _ASCII_OPENING
+        or (root == "ja" and stripped[-1] in _JAPANESE_FORBIDDEN_END)
     )
 
 
@@ -1551,6 +1774,43 @@ def _renumber_cues(cues: list[SubtitleCue]) -> list[SubtitleCue]:
         )
         for index, cue in enumerate(cues, start=1)
     ]
+
+
+def _repair_punctuation_boundaries(cues, *, source_text, language):
+    """Transfer punctuation at a failed boundary without moving spoken words.
+
+    This is a separate fallback from merging/rebalancing complete cues. Source
+    offsets remain contiguous, and all acoustic endpoints remain unchanged.
+    Ambiguous straight quotes and paragraph boundaries are left to validation.
+    """
+    repaired = list(cues)
+    count = 0
+    root = _language_root(language)
+    for index in range(len(repaired) - 1):
+        left, right = repaired[index:index + 2]
+        boundary = left.source_end
+        if boundary != right.source_start:
+            continue
+        moved = boundary
+        # A closing mark belongs to the spoken text on its left.
+        while moved < right.source_end and source_text[moved] in _closing_for(root):
+            moved += 1
+        if moved == boundary:
+            # An opening mark belongs to the spoken text on its right.
+            while moved > left.source_start and source_text[moved - 1] in _opening_for(root):
+                moved -= 1
+        if moved == boundary:
+            continue
+        left_text = source_text[left.source_start:moved]
+        right_text = source_text[moved:right.source_end]
+        if not all(any(c.isalnum() for c in text) for text in (left_text, right_text)):
+            continue
+        repaired[index] = replace(left, source_end=moved,
+                                  text=_normalize_fragment(left_text, language))
+        repaired[index + 1] = replace(right, source_start=moved,
+                                      text=_normalize_fragment(right_text, language))
+        count += 1
+    return repaired, count
 
 
 def _repair_problem_cues(
@@ -1624,16 +1884,83 @@ def _repair_problem_cues(
         if not candidates:
             cursor += 1
             continue
-        if root in {"ja", "ko"}:
-            candidate_limit = _candidate_char_limit(profile, display_profile, language)
-            candidates = [
-                item
-                for item in candidates
-                if _display_width(item[2].text, language) <= candidate_limit
-            ]
-        if not candidates:
+        candidate_limit = _candidate_char_limit(profile, display_profile, language)
+        within_limit = [
+            item for item in candidates if _display_width(item[2].text, language) <= candidate_limit
+        ]
+        if not within_limit:
+            rebalanced_candidates: list[tuple[float, int, tuple[SubtitleCue, SubtitleCue]]] = []
+            if cursor > 0 and (
+                allow_cross_paragraph or not _cue_has_paragraph_before(cue, source_text)
+            ):
+                rebalanced = _rebalance_cue_pair(
+                    repaired[cursor - 1],
+                    cue,
+                    source_text=source_text,
+                    language=language,
+                    profile=profile,
+                    display_profile=display_profile,
+                )
+                if rebalanced is not None:
+                    rebalanced_candidates.append(
+                        (
+                            sum(
+                                _merge_candidate_cost(
+                                    item,
+                                    language,
+                                    profile,
+                                    display_profile=display_profile,
+                                )
+                                for item in rebalanced
+                            )
+                            + (0 if direction == "previous" else 25),
+                            cursor - 1,
+                            rebalanced,
+                        )
+                    )
+            if cursor + 1 < len(repaired) and (
+                allow_cross_paragraph
+                or not _cue_has_paragraph_before(repaired[cursor + 1], source_text)
+            ):
+                rebalanced = _rebalance_cue_pair(
+                    cue,
+                    repaired[cursor + 1],
+                    source_text=source_text,
+                    language=language,
+                    profile=profile,
+                    display_profile=display_profile,
+                )
+                if rebalanced is not None:
+                    rebalanced_candidates.append(
+                        (
+                            sum(
+                                _merge_candidate_cost(
+                                    item,
+                                    language,
+                                    profile,
+                                    display_profile=display_profile,
+                                )
+                                for item in rebalanced
+                            )
+                            + (0 if direction == "next" else 25),
+                            cursor,
+                            rebalanced,
+                        )
+                    )
+            if rebalanced_candidates:
+                _cost, replace_at, rebalanced = min(
+                    rebalanced_candidates,
+                    key=lambda item: item[0],
+                )
+                repaired[replace_at : replace_at + 2] = list(rebalanced)
+                # The pair has already been reconsidered at every legal source
+                # boundary.  Moving forward prevents malformed unmatched quote
+                # runs from oscillating forever between equivalent splits.
+                cursor = replace_at + 2
+                continue
             cursor += 1
             continue
+        candidates = within_limit
 
         _cost, replace_at, candidate = min(candidates, key=lambda item: item[0])
         repaired[replace_at : replace_at + 2] = [candidate]
@@ -1710,14 +2037,9 @@ def _line_break_text(
         right = display[boundary:].lstrip()
         if not left or not right:
             continue
-        if (
-            _display_width(left, language) > width
-            or _display_width(right, language) > width
-        ):
+        if _display_width(left, language) > width or _display_width(right, language) > width:
             continue
-        if left.endswith(tuple(_opening_for(root))) or right.startswith(
-            tuple(_closing_for(root))
-        ):
+        if _ends_with_opening(left, root) or _starts_with_closing(right, root):
             continue
         balance = abs(_display_width(left, language) - _display_width(right, language))
         punctuation_bonus = _boundary_level(left) * -8
@@ -1823,9 +2145,7 @@ def _layout_quality(
                     {
                         "sequence": cue.sequence,
                         "line_count": len(lines),
-                        "max_line_width": max(
-                            _display_width(line, language) for line in lines
-                        ),
+                        "max_line_width": max(_display_width(line, language) for line in lines),
                         "text": cue.text,
                     }
                 )
@@ -1864,7 +2184,7 @@ def _layout_quality(
 class SubtitleLayoutSolver:
     """Single production entry point for deterministic cue layout."""
 
-    version = "1"
+    version = "3"
 
     def solve(
         self,
@@ -1944,7 +2264,11 @@ class SubtitlePipeline:
     # 3.4 introduces scoped audio-window alignment and baseline timing merge.
     # A distinct identity prevents 2.9.5/3.3 caches and failed recovery plans
     # from being mistaken for results produced by the new algorithm.
-    version = "3.4.0"
+    # 3.4.1 bounds final Latin flash-cue repair and reports gross source/audio
+    # mismatches as input problems that must not be retried unchanged.
+    # 3.5 rejects infeasible timing gaps and versions the source-faithful layout
+    # independently from reusable acoustic timing candidates.
+    version = "3.6.0"
 
     def __init__(
         self,
@@ -1986,6 +2310,23 @@ class SubtitlePipeline:
             maximum_unmatched_run=maximum_unmatched_run,
         )
         timed_atoms = list(mapping.timed_atoms)
+        # A collapsed provider phrase cannot supply independent times for its
+        # words. Detect it before layout's overlap normalization can manufacture
+        # flash cues, including when this builder is called outside the service.
+        from supeiyin.subtitles.word_boundaries import imported_timing_repair_windows
+
+        repair_windows = imported_timing_repair_windows(
+            source_text, language, timings, audio_duration_ms, dense_only=True,
+        )
+        if repair_windows:
+            raise TimingMappingError(
+                "subtitle timing contains collapsed anchors requiring local audio repair",
+                diagnostics={
+                    "failure_kind": "collapsed_timing_anchor",
+                    "mapping_confidence": mapping.confidence,
+                    "repair_windows": list(repair_windows),
+                },
+            )
         timed_atoms = _split_overlong_cjk_atoms(
             timed_atoms,
             source_text=source_text,
@@ -2000,6 +2341,12 @@ class SubtitlePipeline:
             audio_duration_ms=audio_duration_ms,
             display_profile=active_display_profile,
         )
+        cues, boundary_repairs = _repair_punctuation_boundaries(
+            cues, source_text=source_text, language=language,
+        )
+        if boundary_repairs:
+            cues = _apply_line_breaks(cues, language=language,
+                                      display_profile=active_display_profile)
         quality = self._validate(
             source_text=source_text,
             language=language,
@@ -2017,10 +2364,22 @@ class SubtitlePipeline:
                 else []
             ),
         )
+        quality.layout_quality["punctuation_boundary_repairs"] = boundary_repairs
         return SubtitleDocument(
             source_text=source_text,
             language=language,
             audio_duration_ms=audio_duration_ms,
+            layout_identity=layout_identity(
+                source_text=source_text, language=language, timings=timings,
+                audio_duration_ms=audio_duration_ms, display_profile=active_display_profile,
+                pipeline_version=self.version, solver_version=self.layout_solver.version,
+                minimum_mapping_confidence=(
+                    self.minimum_mapping_confidence if minimum_mapping_confidence is None
+                    else minimum_mapping_confidence
+                ),
+                maximum_unmatched_run=maximum_unmatched_run,
+                warning_unmatched_run=warning_unmatched_run,
+            ),
             cues=tuple(cues),
             quality=quality,
             timing_source_spans=tuple(
@@ -2046,12 +2405,38 @@ class SubtitlePipeline:
         display_profile: SubtitleDisplayProfile = DEFAULT_DISPLAY_PROFILE,
         mapping_warnings: list[str] | None = None,
     ) -> SubtitleQuality:
+        def layout_error(message, kind, cue=None):
+            diagnostics = {"failure_kind": kind}
+            if cue is not None:
+                diagnostics.update(sequence=cue.sequence, source_start=cue.source_start,
+                    source_end=cue.source_end, start_ms=cue.start_ms, end_ms=cue.end_ms)
+            return SubtitleLayoutError(message, diagnostics=diagnostics)
+
         if not cues:
             raise ValueError("subtitle validation failed: no cues")
         root = _language_root(language)
         profile = _PROFILES.get(root, _DEFAULT_PROFILE)
         if cues[0].source_start != 0 or cues[-1].source_end != len(source_text):
             raise ValueError("subtitle validation failed: source spans do not cover the script")
+        expected = normalize_output_text(source_text, language)
+        audio_minutes = audio_duration_ms / 60_000
+        minimum_long_form_cues = max(2, int(audio_minutes * 2))
+        if (
+            audio_duration_ms >= 120_000
+            and len(cues) < minimum_long_form_cues
+            and len(expected) > len(cues) * profile.emergency_max * 2
+        ):
+            raise ValueError(
+                "subtitle validation failed: catastrophic cue density "
+                f"({len(cues)} cues for {audio_minutes:.1f} minutes)"
+            )
+        flash_cue_count = sum(cue.end_ms - cue.start_ms < _MIN_CUE_MS for cue in cues)
+        if audio_duration_ms >= 120_000 and flash_cue_count / len(cues) > 0.25:
+            raise ValueError(
+                "subtitle validation failed: catastrophic cue density "
+                f"({flash_cue_count}/{len(cues)} cues below {_MIN_CUE_MS}ms "
+                f"across {audio_minutes:.1f} minutes)"
+            )
         warnings: list[str] = list(mapping_warnings or [])
         preferred_limit_count = 0
         emergency_limit_count = 0
@@ -2068,8 +2453,23 @@ class SubtitlePipeline:
         previous_time_end = 0
         previous_time_start = 0
         previous_display = ""
+        catastrophic_width_limit = (
+            _candidate_char_limit(
+                profile,
+                display_profile,
+                language,
+            )
+            * 2
+        )
         for cue in cues:
             display = _display_text(cue.text, language)
+            length = _display_width(display, language)
+            if root not in {"zh", "ja", "ko"} and length > catastrophic_width_limit:
+                raise ValueError(
+                    "subtitle validation failed: catastrophic cue span "
+                    f"(sequence {cue.sequence}, width {length:.0f}, "
+                    f"maximum {catastrophic_width_limit})"
+                )
             if cue.source_start != previous_source_end:
                 raise ValueError("subtitle validation failed: source spans are not contiguous")
             if cue.start_ms < previous_time_end:
@@ -2095,7 +2495,12 @@ class SubtitlePipeline:
                         )
             duration_ms = cue.end_ms - cue.start_ms
             if duration_ms < _MIN_CUE_MS:
-                raise ValueError("subtitle validation failed: flash cue below 500ms")
+                raise SubtitleLayoutError(
+                    "subtitle validation failed: flash cue below 500ms",
+                    diagnostics={"failure_kind": "short_cue", "sequence": cue.sequence,
+                        "source_start": cue.source_start, "source_end": cue.source_end,
+                        "start_ms": cue.start_ms, "end_ms": cue.end_ms},
+                )
             if duration_ms > _MAX_CUE_MS:
                 duration_guidance_count += 1
             if cue.end_ms > audio_duration_ms:
@@ -2108,16 +2513,28 @@ class SubtitlePipeline:
                 or len(lines) > display_profile.max_lines
                 or any(not line.strip() for line in lines)
             ):
-                raise ValueError("subtitle validation failed: empty or malformed cue")
+                raise layout_error("subtitle validation failed: empty or malformed cue", "malformed_cue", cue)
             if not any(character.isalnum() for character in display):
-                raise ValueError("subtitle validation failed: standalone punctuation cue")
+                raise layout_error("subtitle validation failed: standalone punctuation cue", "punctuation_only", cue)
             if _starts_with_closing(display, root) or _ends_with_opening(display, root):
-                raise ValueError("subtitle validation failed: dangling punctuation or quote")
+                raise SubtitleLayoutError(
+                    "subtitle validation failed: dangling punctuation or quote "
+                    f"(cue {cue.sequence}, source {cue.source_start}:{cue.source_end}, "
+                    f"time {cue.start_ms}:{cue.end_ms}ms)",
+                    diagnostics={
+                        "failure_kind": "dangling_punctuation_or_quote",
+                        "sequence": cue.sequence,
+                        "source_start": cue.source_start,
+                        "source_end": cue.source_end,
+                        "start_ms": cue.start_ms,
+                        "end_ms": cue.end_ms,
+                    },
+                )
             if root == "ja" and (
                 display.startswith(tuple(_JAPANESE_FORBIDDEN_START))
                 or display.endswith(tuple(_JAPANESE_FORBIDDEN_END))
             ):
-                raise ValueError("subtitle validation failed: Japanese kinsoku violation")
+                raise layout_error("subtitle validation failed: Japanese kinsoku violation", "kinsoku_violation", cue)
             if (
                 root in {"de", "en", "es", "ko"}
                 and 0 < cue.source_end < len(source_text)
@@ -2130,8 +2547,7 @@ class SubtitlePipeline:
                     display_profile=display_profile,
                 )
             ):
-                raise ValueError("subtitle validation failed: word split")
-            length = _display_width(display, language)
+                raise layout_error("subtitle validation failed: word split", "word_split", cue)
             max_chars = max(max_chars, round(length))
             max_duration_ms = max(max_duration_ms, duration_ms)
             if length > profile.preferred_max:
@@ -2148,20 +2564,8 @@ class SubtitlePipeline:
             previous_time_start = cue.start_ms
             previous_display = display
         rendered = normalize_output_text("".join(cue.text for cue in cues), language)
-        expected = normalize_output_text(source_text, language)
         if rendered != expected:
-            raise ValueError("subtitle validation failed: rendered text differs from source")
-        audio_minutes = audio_duration_ms / 60_000
-        minimum_long_form_cues = max(2, int(audio_minutes * 2))
-        if (
-            audio_duration_ms >= 120_000
-            and len(cues) < minimum_long_form_cues
-            and len(expected) > len(cues) * profile.emergency_max * 2
-        ):
-            raise ValueError(
-                "subtitle validation failed: catastrophic cue density "
-                f"({len(cues)} cues for {audio_minutes:.1f} minutes)"
-            )
+            raise layout_error("subtitle validation failed: rendered text differs from source", "rendered_source_mismatch")
         cue_gate = score_cue_quality(cues, language=language, profile=profile)
         layout_quality = _layout_quality(
             source_text=source_text,
@@ -2187,8 +2591,7 @@ class SubtitlePipeline:
             )
         if layout_quality["line_width_violation_count"]:
             line_width_message = (
-                f"{layout_quality['line_width_violation_count']} cues exceed "
-                "line width guidance"
+                f"{layout_quality['line_width_violation_count']} cues exceed line width guidance"
             )
             if root in {"ja", "ko"}:
                 examples = layout_quality["line_width_violation_examples"]
@@ -2196,15 +2599,11 @@ class SubtitlePipeline:
                     {
                         "code": "cjk_line_width_exceeded",
                         "severity": "hard",
-                        "sequence": (
-                            int(examples[0]["sequence"]) if examples else 0
-                        ),
+                        "sequence": (int(examples[0]["sequence"]) if examples else 0),
                         "start_ms": 0,
                         "end_ms": 0,
                         "duration_ms": 0,
-                        "chars": (
-                            float(examples[0]["max_line_width"]) if examples else 0
-                        ),
+                        "chars": (float(examples[0]["max_line_width"]) if examples else 0),
                         "cps": 0,
                         "text": str(examples[:3]),
                     }
@@ -2213,8 +2612,7 @@ class SubtitlePipeline:
                 warnings.append(line_width_message)
         if layout_quality["short_cue_ratio"] > 0.25:
             warnings.append(
-                "subtitle cue density is high; "
-                f"short_cue_ratio={layout_quality['short_cue_ratio']}"
+                f"subtitle cue density is high; short_cue_ratio={layout_quality['short_cue_ratio']}"
             )
         hard_issues = [issue.as_dict() for issue in cue_gate.hard_issues] + layout_hard_issues
         if hard_issues:
@@ -2223,28 +2621,18 @@ class SubtitlePipeline:
                 f"chars={issue.get('chars')} duration_ms={issue.get('duration_ms')}"
                 for issue in hard_issues[:3]
             )
-            raise ValueError(
-                "subtitle validation failed: cue quality hard gate: "
-                + examples
-            )
+            raise ValueError("subtitle validation failed: cue quality hard gate: " + examples)
         if preferred_limit_count:
-            warnings.append(
-                f"{preferred_limit_count} cues exceed preferred character guidance"
-            )
+            warnings.append(f"{preferred_limit_count} cues exceed preferred character guidance")
         if emergency_limit_count:
-            warnings.append(
-                f"{emergency_limit_count} cues exceed emergency character guidance"
-            )
+            warnings.append(f"{emergency_limit_count} cues exceed emergency character guidance")
         if reading_speed_count:
             warnings.append(f"{reading_speed_count} cues exceed reading-speed guidance")
         if duration_guidance_count:
-            warnings.append(
-                f"{duration_guidance_count} cues exceed preferred duration guidance"
-            )
+            warnings.append(f"{duration_guidance_count} cues exceed preferred duration guidance")
         if large_gap_count:
             warnings.append(
-                f"{large_gap_count} large subtitle timing gap(s) detected; "
-                f"max_gap_ms={max_gap_ms}"
+                f"{large_gap_count} large subtitle timing gap(s) detected; max_gap_ms={max_gap_ms}"
             )
         return SubtitleQuality(
             mapping_confidence=mapping_confidence,
@@ -2320,9 +2708,7 @@ class SubtitlePipeline:
                 cue_spans=[(cue.source_start, cue.source_end) for cue in document.cues],
                 parsed_texts=[item[3] for item in parsed],
             )
-            expected_canonical = normalize_output_text(
-                document.source_text, document.language
-            )
+            expected_canonical = normalize_output_text(document.source_text, document.language)
             if rendered != expected_canonical:
                 raise SubtitlePublicationError(
                     "subtitle SRT readback failed: source text coverage changed",
@@ -2341,19 +2727,14 @@ class SubtitlePipeline:
         except SubtitlePublicationError:
             raise
         except Exception as exc:
-            stage = (
-                "srt_readback_parse"
-                if part_path.is_file()
-                else "srt_part_write"
-            )
+            stage = "srt_readback_parse" if part_path.is_file() else "srt_part_write"
             raise SubtitlePublicationError(
                 str(exc),
                 diagnostics={
                     "failure_stage": stage,
                     "part_srt_path": str(part_path),
                     "publisher_cues_before_write": [
-                        _display_text(cue.text, document.language)
-                        for cue in document.cues
+                        _display_text(cue.text, document.language) for cue in document.cues
                     ],
                     "srt_parser_cues": [item[3] for item in parsed],
                 },

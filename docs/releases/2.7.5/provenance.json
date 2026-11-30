@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-07-05T15:07:26.678486+00:00",
+  "product": "速配音",
+  "identifier": "com.inkforge.supeiyin",
+  "version": "2.7.5",
+  "git": {
+    "commit": "e0d9c1b76689b847062f4aa118252b84e3922672",
+    "status_short": "?? ./"
+  },
+  "build_inputs": {
+    "package_version": "2.7.5",
+    "tauri_version": "2.7.5",
+    "bundle_targets": [
+      "nsis"
+    ],
+    "external_bin": [
+      "binaries/supeiyin-sidecar"
+    ],
+    "resources": {
+      "resources/ffmpeg.exe": "resources/bin/ffmpeg.exe",
+      "resources/resource-manifest.json": "resources/resource-manifest.json",
+      "resources/user-manual.txt": "resources/user-manual.txt",
+      "resources/速配音操作手册.txt": "resources/速配音操作手册.txt"
+    }
+  },
+  "software_bill_of_materials": {
+    "path": "docs/sbom-2.7.5.cdx.json",
+    "exists": true,
+    "size_bytes": 146214,
+    "sha256": "34fc75535942697f33b7fa69d586291fa1c4d81cae6c4f922499af084883dde8"
+  },
+  "release_artifacts": {
+    "version": "2.7.5",
+    "root": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop",
+    "installer": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.7.5_x64-setup.exe",
+    "resource_manifest": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\resource-manifest.json",
+    "sbom": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\docs\\sbom-2.7.5.cdx.json",
+    "require_signatures": false,
+    "artifacts": [
+      {
+        "label": "installer",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\速配音_2.7.5_x64-setup.exe",
+        "exists": true,
+        "size_bytes": 73021075,
+        "sha256": "546a073e9100b4cb94ee2c5fac3840513a2ba180d45fc267ed1db2b65b5a032f",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\target\\release\\bundle\\nsis\\閫熼厤闊砡2.7.5_x64-setup.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 46359429,
+        "sha256": "8cfc85d1bacdf7f0a6572021e189ff8cc16d9d9973c789e0443e37707e21976d",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:supeiyin-sidecar",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe",
+        "exists": true,
+        "size_bytes": 46359429,
+        "sha256": "8cfc85d1bacdf7f0a6572021e189ff8cc16d9d9973c789e0443e37707e21976d",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\binaries\\supeiyin-sidecar-x86_64-pc-windows-msvc.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:ffmpeg",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\ffmpeg.exe",
+        "exists": true,
+        "size_bytes": 87638016,
+        "sha256": "2ce797a0f88d7f067180338fb227f7b1928ea727bd9a4d7a1d022f7c52af71a3",
+        "signature_status": "NotSigned",
+        "signature_subject": null,
+        "signature_message": "The file C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\ffmpeg.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170"
+      },
+      {
+        "label": "resource:user-manual",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\user-manual.txt",
+        "exists": true,
+        "size_bytes": 4544,
+        "sha256": "625055f5036e0676b9797fd0e877010b37adb10999767e14c9d41b4bdfe8b33b",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      },
+      {
+        "label": "resource:user-manual-original-name",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\src-tauri\\resources\\速配音操作手册.txt",
+        "exists": true,
+        "size_bytes": 4544,
+        "sha256": "625055f5036e0676b9797fd0e877010b37adb10999767e14c9d41b4bdfe8b33b",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      },
+      {
+        "label": "sbom",
+        "path": "C:\\Users\\30869\\AppData\\Roaming\\Antigravity\\User\\AI-chat\\supeiyin-desktop\\docs\\sbom-2.7.5.cdx.json",
+        "exists": true,
+        "size_bytes": 146214,
+        "sha256": "34fc75535942697f33b7fa69d586291fa1c4d81cae6c4f922499af084883dde8",
+        "signature_status": null,
+        "signature_subject": null,
+        "signature_message": null
+      }
+    ],
+    "warnings": [
+      "installer signature status is NotSigned",
+      "sidecar signature status is NotSigned",
+      "resource:supeiyin-sidecar signature status is NotSigned",
+      "resource:ffmpeg signature status is NotSigned"
+    ],
+    "failures": []
+  },
+  "external_requirements": {
+    "windows_code_signing": "requires a trusted code signing certificate and signing configuration",
+    "tauri_updater": "requires signed update manifests and a stable update endpoint",
+    "clean_vm_matrix": "requires external Windows 10/11 VM coverage before public rollout"
+  }
+}

@@ -1,6 +1,7 @@
 import math
 import struct
 import subprocess
+import tracemalloc
 import wave
 from pathlib import Path
 
@@ -37,6 +38,66 @@ def test_validator_rejects_html_saved_as_mp3(tmp_path: Path) -> None:
 
     with pytest.raises(AudioValidationError, match="HTML"):
         validate_audio(fake_audio)
+
+
+@pytest.mark.parametrize("actual_data_bytes", [0, 101])
+def test_wav_declared_duration_does_not_hide_missing_frames(tmp_path, actual_data_bytes):
+    path = tmp_path / "incomplete.wav"
+    declared = 60 * 24000 * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + declared,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        24000,
+        48000,
+        2,
+        16,
+        b"data",
+        declared,
+    )
+    path.write_bytes(header + b"\0" * actual_data_bytes)
+    with pytest.raises(AudioValidationError, match="truncated"):
+        validate_audio(path)
+
+
+def test_large_wav_validation_has_bounded_python_memory(tmp_path):
+    path = tmp_path / "large.wav"
+    byte_count = 8 * 1024 * 1024
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        for _ in range(byte_count // 65536):
+            stream.writeframesraw(b"\0" * 65536)
+    tracemalloc.start()
+    try:
+        info = validate_audio(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert info.duration_seconds == pytest.approx(byte_count / 48000)
+    assert peak < 2 * 1024 * 1024
+
+
+def test_large_mp3_frame_validation_has_bounded_python_memory(tmp_path):
+    path = tmp_path / "large.mp3"
+    # MPEG-2 Layer III, 144 kbps / 24 kHz: 432 bytes per frame.
+    frame = bytes.fromhex("fff3d4c0") + bytes(428)
+    with path.open("wb") as stream:
+        for _ in range(200):
+            stream.write(frame * 100)
+    assert MP3(path).info.length > 100
+    tracemalloc.start()
+    try:
+        info = validate_audio(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert info.duration_seconds > 100
+    assert peak < 2 * 1024 * 1024
 
 
 def test_validator_rejects_truncated_mp3_that_mutagen_still_parses(

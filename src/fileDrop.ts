@@ -1,10 +1,11 @@
 export type DropSlot =
   | "synthesis-manuscript"
   | "subtitle-audio"
+  | "subtitle-bundle"
   | "subtitle-manuscript";
 
 export type DropPage = "synthesis" | "subtitle" | "unsupported";
-export type DroppedPathKind = "manuscript" | "audio" | "unsupported";
+export type DroppedPathKind = "manuscript" | "audio" | "bundle" | "unsupported";
 
 export type DroppedPath = {
   path: string;
@@ -39,6 +40,7 @@ export function classifyDroppedPath(path: string): DroppedPath {
       ? "manuscript"
       : AUDIO_EXTENSIONS.has(extension)
         ? "audio"
+        : extension === ".zip" ? "bundle"
         : "unsupported",
   };
 }
@@ -70,10 +72,16 @@ export function decideFileDrop(
     return { kind: "reject", message: "同一次拖入中包含重复文件" };
   }
   const dropped = paths.map(classifyDroppedPath);
+  if (page === "subtitle" && dropped.some((item) => item.kind === "bundle")) {
+    if (dropped.length !== 1 || targetSlot === "subtitle-manuscript") {
+      return { kind: "reject", message: "请单独拖入一个配音结果 ZIP；需要补充原稿时再选择原稿" };
+    }
+    return { kind: "accept", assignments: { "subtitle-bundle": dropped[0].path } };
+  }
   if (dropped.some((item) => item.kind === "unsupported")) {
     return {
       kind: "reject",
-      message: "仅支持稿件 .txt/.docx/.ssml/.md 和音频 .mp3/.wav/.m4a/.aac/.flac",
+      message: "支持配音结果 .zip、稿件 .txt/.docx/.ssml/.md 和音频 .mp3/.wav/.m4a/.aac/.flac",
     };
   }
 
@@ -151,12 +159,17 @@ export function applySubtitleDrop<
     displayName: string;
   },
 >(current: T, assignments: DropAssignments): T {
+  const bundlePath = assignments["subtitle-bundle"];
+  if (bundlePath) return {
+    ...current, importMode: "bundle", bundlePath, bundleEntryId: "", audioPath: "",
+    inputPath: "", inputText: "", displayName: taskNameFromDroppedPath(bundlePath),
+  };
   const audioPath = assignments["subtitle-audio"];
   const inputPath = assignments["subtitle-manuscript"];
   if (!audioPath && !inputPath) return current;
   const next = {
     ...current,
-    ...(audioPath ? { audioPath } : {}),
+    ...(audioPath ? { audioPath, ...("importMode" in current ? { importMode: "audio" } : {}) } : {}),
     ...(inputPath ? { inputPath, inputText: "" } : {}),
     displayName: audioPath
       ? taskNameFromDroppedPath(audioPath)
@@ -186,6 +199,7 @@ function slotAtPoint(x: number, y: number): DropSlot | null {
   const slot = element?.dataset.fileDropSlot;
   return slot === "synthesis-manuscript" ||
     slot === "subtitle-audio" ||
+    slot === "subtitle-bundle" ||
     slot === "subtitle-manuscript"
     ? slot
     : null;

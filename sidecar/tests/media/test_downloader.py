@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -25,6 +26,50 @@ def make_zip_bytes() -> bytes:
         archive.writestr("001.mp3", b"ID3" + b"a" * 32_000)
         archive.writestr("001.word.json", "[]")
     return stream.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["running", "starting", "timeout"])
+async def test_external_download_reaps_process_after_cancellation_or_timeout(
+    tmp_path, monkeypatch, phase
+):
+    created = asyncio.Event()
+    processes = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def observe_spawn(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        created.set()
+        if phase == "starting":
+            await asyncio.sleep(0.1)
+        return process
+
+    class LocalHelperDownloader(ExternalCommandDownloader):
+        def _args(self, executable, *_args, **_kwargs):
+            return [executable, "-c", "import time; time.sleep(60)"]
+
+    monkeypatch.setattr("supeiyin.media.downloader.asyncio.create_subprocess_exec", observe_spawn)
+    downloader = LocalHelperDownloader(
+        sys.executable, method="aria2", timeout_seconds=0.05 if phase == "timeout" else 60
+    )
+    task = asyncio.create_task(
+        downloader.download("https://unused.invalid", tmp_path / "result.zip")
+    )
+    try:
+        await created.wait()
+        if phase != "timeout":
+            task.cancel()
+        with pytest.raises(NetworkReadError if phase == "timeout" else asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(processes[0].wait(), timeout=1)
+        assert processes[0].returncode is not None
+        assert not (tmp_path / "result.zip").exists()
+    finally:
+        for process in processes:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
 
 
 @pytest.mark.asyncio
