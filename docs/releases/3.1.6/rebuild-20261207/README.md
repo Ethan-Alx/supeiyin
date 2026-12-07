@@ -6,6 +6,7 @@ The earlier recovery fixes for cancellation during the first subtitle database r
 
 The release attachments contain the current source snapshot, the supplied rebuilt installer, its build identity, a source manifest and validation summary. The installer was built from the local working tree before this archival commit; its embedded identity retains the previous base commit and `dirty=true`.
 
-Verification performed for this upload: 76 frontend tests passed; frozen sidecar and guardian tests passed; two desktop lifecycle generations passed; version consistency and internal artifact verification passed. The browser regression rerun has failures; see the attached validation summary for final counts. These checks do not qualify this unsigned internal build as a stable release. Azure live synthesis, billing and full acoustic qualification were not performed.
+Verification performed for this upload: 76 frontend tests passed; frozen sidecar and guardian tests passed; two desktop lifecycle generations passed; version consistency and internal artifact verification passed. All 33 browser regressions passed on an isolated preview port. The initial run hit an unrelated directory-listing server already using port 4175; it was an environment collision, not a product test result. See the attached validation summary for backend results. These checks do not qualify this unsigned internal build as a stable release. Azure live synthesis, billing and full acoustic qualification were not performed.
 
 The installed sibling `app` directory was not upgraded by this upload. Use the new release installer to install this build. Real manuscripts, audio, account databases, credentials and raw local diagnostic logs are excluded from this public backup.
+
