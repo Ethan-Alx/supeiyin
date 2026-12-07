@@ -117,7 +117,9 @@ class RestSynthesizer:
                             ):
                                 raise NetworkReadError(
                                     "Azure Speech response exceeded "
-                                    f"{max_elapsed_seconds:.0f}s wall-clock limit"
+                                    f"{max_elapsed_seconds:.0f}s wall-clock limit",
+                                    request_id=request_id,
+                                    received_bytes=received_bytes,
                                 )
                             if data:
                                 stream.write(data)
@@ -129,6 +131,8 @@ class RestSynthesizer:
                 except (
                     httpx.ReadError,
                     httpx.ReadTimeout,
+                    httpx.WriteError,
+                    httpx.WriteTimeout,
                     httpx.ProtocolError,
                     ssl.SSLError,
                 ) as exc:
@@ -138,7 +142,12 @@ class RestSynthesizer:
                         received_bytes=received_bytes,
                     ) from exc
             atomic_replace(part_path, output_path)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ProxyError,
+            httpx.PoolTimeout,
+        ) as exc:
             part_path.unlink(missing_ok=True)
             raise NetworkConnectError(
                 f"Unable to connect to Azure Speech: {exc}",
@@ -147,6 +156,8 @@ class RestSynthesizer:
         except (
             httpx.ReadError,
             httpx.ReadTimeout,
+            httpx.WriteError,
+            httpx.WriteTimeout,
             httpx.ProtocolError,
             ssl.SSLError,
         ) as exc:

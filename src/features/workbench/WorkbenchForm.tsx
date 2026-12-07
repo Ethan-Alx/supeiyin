@@ -1,5 +1,5 @@
 import { FileText, FolderOpen, Search, Volume2 } from "lucide-react";
-import type { Dispatch, SetStateAction } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 
 import { accountHealthPresentation, safeStyleForVoice, styleOptionsForVoice, voiceCapabilities } from "../../jobForm";
 import type {
@@ -42,33 +42,11 @@ export interface WorkbenchFormState {
   cleanWhitespace: boolean;
 }
 
-export function useJobFormShape(): WorkbenchFormState {
-  return {
-    displayName: "",
-    inputPath: "",
-    inputText: "",
-    outputDir: "",
-    accountId: "",
-    language: "",
-    voice: "",
-    mode: "batch",
-    outputFormat: outputFormats[0].value,
-    rate: 1,
-    pitch: 0,
-    volume: 1,
-    style: "default",
-    styleDegree: 1,
-    subtitles: true,
-    previewText: "",
-    cleanWhitespace: false
-  };
-}
-
 export function JobForm({
   accounts,
   form,
   languageOptions,
-  selectedAccount,
+  selectedAccount: _selectedAccount,
   voices,
   onChooseInput,
   onChooseOutput,
@@ -539,9 +517,32 @@ function SliderField({
   const inputMax = suffix === "%" ? max * 100 : max;
   const inputStep = suffix === "%" ? step * 100 : step;
   const decimals = suffix === "%" || step >= 1 ? 0 : 2;
-  const commitNumber = (rawValue: number) => {
-    const bounded = Math.min(inputMax, Math.max(inputMin, rawValue));
+  const formattedShown = Number.isFinite(shownValue)
+    ? Number(shownValue).toFixed(decimals)
+    : Number(inputMin).toFixed(decimals);
+  const [draft, setDraft] = useState(formattedShown);
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(formattedShown);
+    }
+  }, [editing, formattedShown]);
+
+  const commitText = (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || trimmed === "-" || trimmed === "." || trimmed === "-.") {
+      setDraft(formattedShown);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraft(formattedShown);
+      return;
+    }
+    const bounded = Math.min(inputMax, Math.max(inputMin, parsed));
     onChange(suffix === "%" ? bounded / 100 : bounded);
+    setDraft(bounded.toFixed(decimals));
   };
   return (
     <label className="slider-field">
@@ -552,8 +553,11 @@ function SliderField({
           max={max}
           step={step}
           type="range"
-          value={value}
-          onChange={(event) => onChange(Number(event.target.value))}
+          value={Number.isFinite(value) ? value : min}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            if (Number.isFinite(next)) onChange(next);
+          }}
         />
         <span className="slider-number">
           <input
@@ -561,8 +565,29 @@ function SliderField({
             max={inputMax}
             step={inputStep}
             type="number"
-            value={Number(shownValue).toFixed(decimals)}
-            onChange={(event) => commitNumber(Number(event.target.value))}
+            value={editing ? draft : formattedShown}
+            onFocus={() => {
+              setEditing(true);
+              setDraft(formattedShown);
+            }}
+            onChange={(event) => {
+              const raw = event.target.value;
+              setDraft(raw);
+              const parsed = Number(raw);
+              if (
+                raw.trim() !== "" &&
+                raw.trim() !== "-" &&
+                Number.isFinite(parsed) &&
+                parsed >= inputMin &&
+                parsed <= inputMax
+              ) {
+                onChange(suffix === "%" ? parsed / 100 : parsed);
+              }
+            }}
+            onBlur={() => {
+              setEditing(false);
+              commitText(draft);
+            }}
           />
           <em>{suffix}</em>
         </span>

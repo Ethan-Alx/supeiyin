@@ -3,7 +3,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-const css = readFileSync(join(process.cwd(), "src", "styles.css"), "utf-8");
+function loadBundledCss(entryPath: string): string {
+  const raw = readFileSync(entryPath, "utf-8");
+  const baseDir = join(entryPath, "..");
+  return raw.replace(/@import\s+["']([^"']+)["'];/g, (_match, rel: string) =>
+    readFileSync(join(baseDir, rel), "utf-8"),
+  );
+}
+
+const css = loadBundledCss(join(process.cwd(), "src", "styles.css"));
 const app = readFileSync(join(process.cwd(), "src", "App.tsx"), "utf-8");
 const taskCenter = readFileSync(
   join(process.cwd(), "src", "features", "tasks", "TaskCenter.tsx"),
@@ -198,8 +206,13 @@ test("voice center virtualizes the large Azure catalog instead of mounting every
 });
 
 test("diagnostics page exposes support details beyond simple counters", () => {
-  assert.match(app, /api\.supportDiagnostics\(\)/);
-  assert.match(app, /api\.supportBundle\(\)/);
+  const diagnosticsHook = readFileSync(
+    join(process.cwd(), "src", "hooks", "useDiagnosticsActions.ts"),
+    "utf-8",
+  );
+  const diagnosticsSource = `${app}\n${diagnosticsHook}`;
+  assert.match(diagnosticsSource, /api\.supportDiagnostics\(\)/);
+  assert.match(diagnosticsSource, /api\.supportBundle\(\)/);
   assert.match(diagnosticsPage, /<h2>本地服务<\/h2>/);
   assert.match(diagnosticsPage, /<h2>数据库<\/h2>/);
   assert.match(diagnosticsPage, /<h2>发布资源<\/h2>/);

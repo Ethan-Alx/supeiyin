@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from supeiyin.subtitles.language_units import LanguageUnit, analyze_language_units
 from supeiyin.subtitles.profiles import LanguageProfile, language_root, profile_for
@@ -60,13 +60,21 @@ class BoundaryGraph:
     units: tuple[LanguageUnit, ...]
     boundaries: tuple[BoundaryPoint, ...]
     protected_spans: tuple[ProtectedSpan, ...] = ()
+    _legal_indices: frozenset[int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_legal_indices",
+            frozenset(boundary.index for boundary in self.boundaries),
+        )
 
     @property
     def legal_indices(self) -> frozenset[int]:
-        return frozenset(boundary.index for boundary in self.boundaries)
+        return self._legal_indices
 
     def contains_legal_break(self, index: int) -> bool:
-        return index in self.legal_indices
+        return index in self._legal_indices
 
 
 class LanguageService:
@@ -77,10 +85,14 @@ class LanguageService:
             if root == "ko"
             else tuple(analyze_language_units(text, language))
         )
-        boundaries = _merge_boundaries(
-            [_boundary_after_unit(text, unit) for unit in units]
-            + _punctuation_boundaries(text)
-        )
+        unit_boundaries: list[BoundaryPoint] = []
+        for unit in units:
+            if unit.paragraph_before and unit.source_start > 0:
+                unit_boundaries.append(
+                    BoundaryPoint(index=unit.source_start, strength=90, reason="paragraph")
+                )
+            unit_boundaries.append(_boundary_after_unit(text, unit))
+        boundaries = _merge_boundaries(unit_boundaries + _punctuation_boundaries(text))
         protected_spans = _protected_spans(text, root)
         boundaries = _remove_boundaries_inside_spans(
             boundaries,
@@ -101,8 +113,6 @@ def _boundary_after_unit(text: str, unit: LanguageUnit) -> BoundaryPoint:
     if index >= len(text):
         return BoundaryPoint(index=index, strength=100, reason="end")
     previous = text[index - 1] if index > 0 else ""
-    if unit.paragraph_before:
-        return BoundaryPoint(index=index, strength=90, reason="paragraph")
     if previous in _SENTENCE_PUNCTUATION:
         return BoundaryPoint(index=index, strength=80, reason="sentence")
     if previous in _CLAUSE_PUNCTUATION:

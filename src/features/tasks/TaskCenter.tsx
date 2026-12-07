@@ -67,7 +67,7 @@ export function TaskList({
   );
   useEffect(() => {
     setVisibleLimit(pageSize);
-  }, [jobs.length, pageSize, query, statusFilter]);
+  }, [pageSize, query, statusFilter]);
   const visibleJobs = filteredJobs.slice(0, visibleLimit);
   const hasMore = visibleJobs.length < filteredJobs.length;
   return (

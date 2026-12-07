@@ -12,7 +12,7 @@ import uuid
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from supeiyin.media.atomic import atomic_replace
+from supeiyin.media.atomic import atomic_replace, file_sha256, write_atomic_json
 
 TIMING_STORE_SCHEMA = 1
 _MAX_CANDIDATE_BYTES = 32 * 1024 * 1024
@@ -66,29 +66,8 @@ def _index_lock(root: Path):
         stripe.release()
 
 
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _encoded(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
-
-
-def write_atomic_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".{uuid.uuid4().hex}.part")
-    try:
-        with temporary.open("wb") as stream:
-            stream.write(_encoded(payload))
-            stream.flush()
-            os.fsync(stream.fileno())
-        atomic_replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 class TimingCandidateStore:

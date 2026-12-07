@@ -35,6 +35,8 @@ class JobCoordinator:
                 f"job {job.id} is stale (loaded {expected}, current {current.revision})"
             )
         previous_status = current.status
+        prev_revision = job.revision
+        prev_updated_at = job.updated_at
         if job.revision <= expected:
             job.revision += 1
             job.updated_at = datetime.now(UTC)
@@ -46,7 +48,13 @@ class JobCoordinator:
                 command_state=command_state,
             )
         except ConcurrentUpdateError as exc:
+            job.revision = prev_revision
+            job.updated_at = prev_updated_at
             raise StaleJobAggregateError(str(exc)) from exc
+        except BaseException:
+            job.revision = prev_revision
+            job.updated_at = prev_updated_at
+            raise
         return job
 
     def update_command(

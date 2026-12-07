@@ -1804,6 +1804,63 @@ async def test_cancel_during_subtitling_preserves_completed_audio_artifact(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["shutdown", "user", "unexpected"])
+async def test_subtitle_cancel_during_initial_database_read_preserves_audio(
+    tmp_path, trigger, monkeypatch,
+):
+    repository = Repository(tmp_path / "jobs.db")
+    job = stored_job(repository, tmp_path, TtsMode.REST)
+    audio = tmp_path / "output" / "audio.wav"
+    write_wav(audio)
+    job.status = JobStatus.COMPLETED
+    job.merged_path = audio
+    repository.save_job(job)
+
+    class NoWork:
+        async def run(self, *_args):
+            raise AssertionError("completed audio must not be synthesized again")
+
+        async def generate(self, **_kwargs):
+            raise AssertionError("cancelled work must not begin alignment")
+
+    manager = JobManager(repository, rest_runner=NoWork(), batch_runner=NoWork(),
+                         subtitle_service=NoWork())
+    original_run = manager.database_executor.run
+    reading = asyncio.Event()
+
+    async def block_initial_read(callback, *args, **kwargs):
+        if callback == repository.get_job and not reading.is_set():
+            reading.set()
+            await asyncio.Event().wait()
+        return await original_run(callback, *args, **kwargs)
+
+    monkeypatch.setattr(manager.database_executor, "run", block_initial_read)
+    manager.rebuild_subtitles(job.id, force_local=True)
+    await asyncio.wait_for(reading.wait(), 3)
+    task = manager._subtitle_tasks[job.id]
+    if trigger == "shutdown":
+        await manager.stop(grace_period_seconds=0)
+    elif trigger == "user":
+        manager.cancel(job.id)
+    else:
+        task.cancel()
+    await task
+
+    result = repository.get_job(job.id)
+    assert result.status == JobStatus.COMPLETED
+    assert result.merged_path == audio and audio.is_file()
+    assert not result.srt_path
+    assert result.error_code == (
+        "SUBTITLE_CANCELLED" if trigger == "user" else "SUBTITLE_INTERRUPTED"
+    )
+    assert result.subtitle_status == (
+        SubtitleStatus.PENDING if trigger == "shutdown" else SubtitleStatus.NEEDS_REPAIR
+    )
+    assert result.subtitle_quality["subtitle_execution"]["elapsed_seconds"] >= 0
+    assert (len(repository.list_recovery_jobs_page()["items"]) == 1) == (trigger == "shutdown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["shutdown", "user", "unexpected"])
 @pytest.mark.parametrize("subtitle_only", [False, True])
 async def test_subtitle_batch_interruption_preserves_reason_and_restart_intent(
     tmp_path, trigger, subtitle_only, monkeypatch,

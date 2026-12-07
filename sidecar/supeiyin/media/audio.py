@@ -103,9 +103,19 @@ def _validate_mp3_frame_tail(path: Path) -> None:
             raise AudioValidationError("MP3 frame stream cannot be validated")
         position = offset + first
         frame_count = 0
+        chunk_size = 65_536
+        buf_start = offset
+        buf = prefix
         while position + 4 <= size:
-            stream.seek(position)
-            frame_length = _mp3_frame_length(stream.read(4), 0)
+            rel = position - buf_start
+            if rel < 0 or rel + 4 > len(buf):
+                stream.seek(position)
+                buf_start = position
+                buf = stream.read(chunk_size)
+                rel = 0
+                if len(buf) < 4:
+                    break
+            frame_length = _mp3_frame_length(buf, rel)
             if frame_length is None:
                 break
             if position + frame_length > size:

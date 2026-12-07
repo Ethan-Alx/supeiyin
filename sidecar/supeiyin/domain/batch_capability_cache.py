@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from supeiyin.media.atomic import atomic_replace
 
@@ -39,6 +41,7 @@ class BatchCapabilityCache:
         ttl_seconds_by_state: dict[str, int] | None = None,
     ) -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
         self.ttl_seconds_by_state = {
             **DEFAULT_TTL_SECONDS_BY_STATE,
             **(ttl_seconds_by_state or {}),
@@ -79,40 +82,41 @@ class BatchCapabilityCache:
         *,
         account_scope: str | None = None,
     ) -> BatchCapabilityEntry | None:
-        data = self._read()
-        key = self._key(
-            region,
-            voice_name,
-            output_format,
-            account_scope=account_scope,
-        )
-        raw = data.get(key)
-        legacy_key = None
-        if raw is None:
-            legacy_key = self._legacy_key(region, voice_name, output_format)
-            raw = data.get(legacy_key)
-        if not isinstance(raw, dict):
-            return None
-        state = str(raw.get("state") or "")
-        if not state:
-            return None
-        updated_at = str(raw.get("updated_at") or "")
-        if self._is_expired(state, updated_at):
-            data.pop(key, None)
-            if legacy_key is not None:
-                data.pop(legacy_key, None)
-            self._write(data)
-            return None
-        return BatchCapabilityEntry(
-            state=state,
-            reason=str(raw.get("reason") or ""),
-            updated_at=updated_at,
-            checked_at=str(raw.get("checked_at") or updated_at),
-            expires_at=str(raw.get("expires_at") or ""),
-            source=str(raw.get("source") or ""),
-            last_error_code=str(raw.get("last_error_code") or ""),
-            request_id=str(raw.get("request_id") or ""),
-        )
+        with self._lock:
+            data = self._read()
+            key = self._key(
+                region,
+                voice_name,
+                output_format,
+                account_scope=account_scope,
+            )
+            raw = data.get(key)
+            legacy_key = None
+            if raw is None:
+                legacy_key = self._legacy_key(region, voice_name, output_format)
+                raw = data.get(legacy_key)
+            if not isinstance(raw, dict):
+                return None
+            state = str(raw.get("state") or "")
+            if not state:
+                return None
+            updated_at = str(raw.get("updated_at") or "")
+            if self._is_expired(state, updated_at):
+                data.pop(key, None)
+                if legacy_key is not None:
+                    data.pop(legacy_key, None)
+                self._write(data)
+                return None
+            return BatchCapabilityEntry(
+                state=state,
+                reason=str(raw.get("reason") or ""),
+                updated_at=updated_at,
+                checked_at=str(raw.get("checked_at") or updated_at),
+                expires_at=str(raw.get("expires_at") or ""),
+                source=str(raw.get("source") or ""),
+                last_error_code=str(raw.get("last_error_code") or ""),
+                request_id=str(raw.get("request_id") or ""),
+            )
 
     def _is_expired(self, state: str, updated_at: str) -> bool:
         raw_date = updated_at
@@ -164,21 +168,17 @@ class BatchCapabilityCache:
         *,
         account_scope: str | None = None,
     ) -> None:
-        data = self._read()
-        data[
-            self._key(
-                region,
-                voice_name,
-                output_format,
-                account_scope=account_scope,
-            )
-        ] = self._entry_payload(
+        self._mark(
+            region,
+            voice_name,
+            output_format,
             state="unsupported",
             reason=reason or "Azure reported this Batch combination is unsupported",
             source="job_failure",
             last_error_code="BATCH_UNSUPPORTED",
+            request_id="",
+            account_scope=account_scope,
         )
-        self._write(data)
 
     def mark_supported(
         self,
@@ -189,20 +189,17 @@ class BatchCapabilityCache:
         *,
         account_scope: str | None = None,
     ) -> None:
-        data = self._read()
-        data[
-            self._key(
-                region,
-                voice_name,
-                output_format,
-                account_scope=account_scope,
-            )
-        ] = self._entry_payload(
+        self._mark(
+            region,
+            voice_name,
+            output_format,
             state="live_supported",
             reason=reason or "Batch succeeded for this region and voice",
             source="job_success",
+            last_error_code="",
+            request_id="",
+            account_scope=account_scope,
         )
-        self._write(data)
 
     def mark_auth_failed(
         self,
@@ -213,21 +210,17 @@ class BatchCapabilityCache:
         *,
         account_scope: str | None = None,
     ) -> None:
-        data = self._read()
-        data[
-            self._key(
-                region,
-                voice_name,
-                output_format,
-                account_scope=account_scope,
-            )
-        ] = self._entry_payload(
+        self._mark(
+            region,
+            voice_name,
+            output_format,
             state="auth_failed",
             reason=reason or "Azure Batch endpoint rejected this key/region; REST may still work",
             source="job_failure",
             last_error_code="BATCH_AUTH_FAILED",
+            request_id="",
+            account_scope=account_scope,
         )
-        self._write(data)
 
     def mark_transient_failed(
         self,
@@ -286,40 +279,44 @@ class BatchCapabilityCache:
         request_id: str,
         account_scope: str | None,
     ) -> None:
-        data = self._read()
-        data[
-            self._key(
-                region,
-                voice_name,
-                output_format,
-                account_scope=account_scope,
+        with self._lock:
+            data = self._read()
+            data[
+                self._key(
+                    region,
+                    voice_name,
+                    output_format,
+                    account_scope=account_scope,
+                )
+            ] = self._entry_payload(
+                state=state,
+                reason=reason,
+                source=source,
+                last_error_code=last_error_code,
+                request_id=request_id,
             )
-        ] = self._entry_payload(
-            state=state,
-            reason=reason,
-            source=source,
-            last_error_code=last_error_code,
-            request_id=request_id,
-        )
-        self._write(data)
+            self._write(data)
 
     def clear(self) -> None:
-        self._write({})
+        with self._lock:
+            self._write({})
 
     def clear_account(self, account_scope: str) -> None:
         scope = account_scope.strip()
         if not scope:
             return
         prefix = f"{scope}|"
-        data = {
-            key: value
-            for key, value in self._read().items()
-            if not key.startswith(prefix)
-        }
-        self._write(data)
+        with self._lock:
+            data = {
+                key: value
+                for key, value in self._read().items()
+                if not key.startswith(prefix)
+            }
+            self._write(data)
 
     def summary(self) -> dict[str, object]:
-        data = self._read()
+        with self._lock:
+            data = self._read()
         states: dict[str, int] = {}
         entries: list[dict[str, str]] = []
         for key, value in data.items():
@@ -359,7 +356,7 @@ class BatchCapabilityCache:
 
     def _write(self, data: dict[str, dict[str, str]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        part_path = self.path.with_suffix(f"{self.path.suffix}.part")
+        part_path = self.path.with_suffix(f"{self.path.suffix}.{uuid4().hex}.part")
         try:
             with part_path.open("w", encoding="utf-8", newline="\n") as stream:
                 json.dump(data, stream, ensure_ascii=False, indent=2, sort_keys=True)

@@ -50,6 +50,9 @@ function normalizedWindowsPath(path: string): string {
 }
 
 function slotAccepts(slot: DropSlot, path: DroppedPath): boolean {
+  if (slot === "subtitle-bundle") {
+    return path.kind === "bundle";
+  }
   return slot.endsWith("manuscript") ? path.kind === "manuscript" : path.kind === "audio";
 }
 
@@ -91,7 +94,12 @@ export function decideFileDrop(
       return { kind: "reject", message: "请把文件拖到当前页面对应的文件框" };
     }
     if (dropped.length !== 1 || !slotAccepts(targetSlot, dropped[0])) {
-      const expected = targetSlot.endsWith("manuscript") ? "原稿文件" : "音频文件";
+      const expected =
+        targetSlot === "subtitle-bundle"
+          ? "配音结果 ZIP"
+          : targetSlot.endsWith("manuscript")
+            ? "原稿文件"
+            : "音频文件";
       return { kind: "reject", message: `此区域只接受一个${expected}` };
     }
     return { kind: "accept", assignments: { [targetSlot]: dropped[0].path } };

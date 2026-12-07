@@ -120,7 +120,7 @@ class AlignmentRuntimeManager:
                 python_path,
                 f"missing runtime python: {python_path}",
             )
-        modules = ('stable_whisper', 'torch', 'docx') + (
+        modules = ('stable_whisper', 'torch') + (
             ('faster_whisper', 'ctranslate2') if require_accelerator else ())
         check = (
             _RUNTIME_PROBE_SCRIPT
@@ -407,15 +407,19 @@ class AlignmentRuntimeManager:
         """Restore the last atomically activated runtime and verify it."""
 
         try:
-            from local_subtitle_aligner.runtime import ResourceManager
+            from local_subtitle_aligner.runtime import (
+                ResourceManager,
+                _runtime_install_lock,
+            )
         except ImportError as exc:
             raise RuntimeError("subtitle resource manager is unavailable") from exc
-        manager = ResourceManager(runtime_dir=self.runtime_dir)
-        manager.rollback_alignment_runtime()
-        status = self.status()
-        if not status.ready:
-            raise RuntimeError(f"字幕运行环境回滚后仍不可用: {status.message}")
-        return status
+        with _runtime_install_lock(self.runtime_dir, lock_name="prepare.lock"):
+            manager = ResourceManager(runtime_dir=self.runtime_dir)
+            manager.rollback_alignment_runtime()
+            status = self.status()
+            if not status.ready:
+                raise RuntimeError(f"字幕运行环境回滚后仍不可用: {status.message}")
+            return status
 
     def benchmark(self) -> AlignmentRuntimeBenchmark:
         python_path = self.python_path()

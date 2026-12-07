@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import time
 from dataclasses import dataclass
 
@@ -103,7 +104,10 @@ class BatchClient:
             if status == "Succeeded":
                 result_url = str((data.get("outputs") or {}).get("result") or "")
                 if not result_url:
-                    raise BatchSynthesisError("Azure Batch succeeded without a result URL")
+                    raise BatchSynthesisError(
+                        "Azure Batch succeeded without a result URL",
+                        synthesis_id=synthesis_id,
+                    )
                 return BatchResult(
                     synthesis_id=synthesis_id,
                     result_url=result_url,
@@ -209,10 +213,22 @@ class BatchClient:
         for attempt in range(1, self.request_attempts + 1):
             try:
                 response = await client.request(method, url, headers=headers, **kwargs)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ProxyError,
+                httpx.PoolTimeout,
+            ) as exc:
                 last_error = NetworkConnectError("Unable to connect to Azure Batch API")
                 last_error.__cause__ = exc
-            except (httpx.ReadError, httpx.ReadTimeout) as exc:
+            except (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.WriteTimeout,
+                httpx.ProtocolError,
+                ssl.SSLError,
+            ) as exc:
                 last_error = NetworkReadError("Azure Batch API response was interrupted")
                 last_error.__cause__ = exc
             else:
@@ -232,7 +248,8 @@ class BatchClient:
                 continue
 
             if attempt >= self.request_attempts:
-                assert last_error is not None
+                if last_error is None:
+                    raise RuntimeError("Azure Batch request failed without an error")
                 raise last_error
             await asyncio.sleep(self.retry_base_seconds * (2 ** (attempt - 1)))
         raise RuntimeError("unreachable Batch request retry state")
@@ -241,7 +258,7 @@ class BatchClient:
     def _retry_after(response: httpx.Response) -> float | None:
         raw = response.headers.get("Retry-After")
         try:
-            return max(0.0, float(raw)) if raw is not None else None
+            return min(120.0, max(0.0, float(raw))) if raw is not None else None
         except ValueError:
             return None
 
@@ -273,7 +290,7 @@ class BatchClient:
             candidates.append(properties.get("billingDetails"))
         candidates.append(data.get("billingDetails"))
         for candidate in candidates:
-            if isinstance(candidate, int) and candidate > 0:
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
                 return candidate
             if not isinstance(candidate, dict):
                 continue
@@ -285,10 +302,12 @@ class BatchClient:
                 "textCharacters",
             ):
                 value = candidate.get(key)
-                if isinstance(value, int) and value > 0:
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                     return value
             numeric_values = [
-                value for value in candidate.values() if isinstance(value, int) and value > 0
+                value
+                for value in candidate.values()
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0
             ]
             if len(numeric_values) == 1:
                 return numeric_values[0]

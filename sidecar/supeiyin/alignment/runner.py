@@ -851,8 +851,8 @@ class LocalAlignmentRunner:
                 stderr=subprocess.PIPE,
                 **_hidden_subprocess_kwargs(),
             )
-        assert process.stdout is not None
-        assert process.stderr is not None
+        if process.stdout is None or process.stderr is None:
+            raise RuntimeError("alignment subprocess pipes were not created")
         stdout_thread = threading.Thread(
             target=_read_stream_lines,
             args=(process.stdout, enqueue_stdout),

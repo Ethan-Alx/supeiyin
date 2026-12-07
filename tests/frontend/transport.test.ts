@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 import { shouldUseNamedPipeFallback } from "../../src/transport.ts";
@@ -62,4 +64,14 @@ test("timed-out reads may use the pipe fallback", () => {
 
 test("read-only bundle preview may retry through pipe without creating a task", () => {
   assert.equal(shouldUseNamedPipeFallback("POST", "/subtitle-imports/preview", true), true);
+});
+
+test("named pipe fallback uses null body for 204/205/304 Response construction", () => {
+  const apiSource = readFileSync(join(process.cwd(), "src", "api.ts"), "utf-8");
+  assert.match(apiSource, /pipeResponse\.status === 204/);
+  assert.match(apiSource, /new Response\(nullBodyStatus \? null : pipeResponse\.body/);
+  for (const status of [204, 205, 304]) {
+    const res = new Response(null, { status });
+    assert.equal(res.status, status);
+  }
 });

@@ -23,14 +23,15 @@ from supeiyin.domain.models import (
     SubtitleStatus,
 )
 from supeiyin.domain.voice_capabilities import voice_capabilities
-from supeiyin.engine.coordinator import CoordinatedRepository, JobCoordinator
+from supeiyin.engine.base_runner import BaseSynthesisRunner
+from supeiyin.engine.coordinator import JobCoordinator
 from supeiyin.engine.errors import NetworkReadError, TtsError
 from supeiyin.engine.gates import SchedulerGates
 from supeiyin.engine.job_output import output_extension, safe_output_name
 from supeiyin.engine.preparer import JobPreparer
 from supeiyin.engine.rest import RestSynthesizer
 from supeiyin.engine.rest_recovery import split_for_rest_recovery
-from supeiyin.engine.scheduler import JobControl, run_pending_chunks
+from supeiyin.engine.scheduler import JobControl, JobPaused, run_pending_chunks
 from supeiyin.media.audio import AudioPart, merge_audio, validate_audio
 from supeiyin.media.publisher import ArtifactPublisher
 from supeiyin.persistence.executor import DatabaseExecutor, shared_database_executor
@@ -60,7 +61,17 @@ def rest_concurrency_for_voice(short_name: str) -> tuple[int, int | None]:
     return 5, 2
 
 
-class RestJobRunner:
+class RestJobRunner(BaseSynthesisRunner):
+    _running_command_state: dict[str, object] = {
+        "queue_reason": "running",
+        "waiting_gate": "",
+        "position_hint": 0,
+        "current_stage": "rest_synthesis",
+        "local_stage": "running",
+        "remote_stage": "streaming",
+        "artifact_stage": "pending",
+    }
+
     def __init__(
         self,
         *,
@@ -78,37 +89,22 @@ class RestJobRunner:
         batch_capability_cache: BatchCapabilityCache | None = None,
         database_executor: DatabaseExecutor | None = None,
     ) -> None:
-        self.coordinator = coordinator or JobCoordinator(repository)
-        self.repository = CoordinatedRepository(repository, self.coordinator)
-        self.database_executor = database_executor or shared_database_executor()
-        self.credentials = credentials
-        self.jobs_root = Path(jobs_root)
-        self.gates = gates
-        self.synthesizer_factory = synthesizer_factory or RestSynthesizer
-        self.subtitle_service = subtitle_service or SubtitleService(
-            alignment_runner=LocalAlignmentRunner(),
-            internal_root=self.jobs_root,
-            artifact_publisher=ArtifactPublisher(repository),
-        )
-        self.defer_subtitles = defer_subtitles
-        self.ffmpeg_path = ffmpeg_path
-        self.ffmpeg_resolver = ffmpeg_resolver
-        self.feature_flags = feature_flags or FeatureFlagRegistry()
-        self.artifact_publisher = ArtifactPublisher(self.repository)
-        self.preparer = JobPreparer(
-            self.repository,
-            jobs_root,
-            coordinator=self.coordinator,
-            feature_flags=self.feature_flags,
+        super().__init__(
+            repository=repository,
+            credentials=credentials,
+            jobs_root=jobs_root,
+            gates=gates,
+            subtitle_service=subtitle_service,
+            defer_subtitles=defer_subtitles,
+            ffmpeg_path=ffmpeg_path,
+            ffmpeg_resolver=ffmpeg_resolver,
+            coordinator=coordinator,
+            feature_flags=feature_flags,
             batch_capability_cache=batch_capability_cache,
+            pass_batch_cache_to_preparer=True,
+            database_executor=database_executor,
         )
-
-    async def _offload(self, callback, /, *args, **kwargs):
-        owner = getattr(callback, "__self__", None)
-        database_owners = (self.repository, self.preparer, self.coordinator)
-        if any(owner is candidate for candidate in database_owners):
-            return await self.database_executor.run(callback, *args, **kwargs)
-        return await asyncio.to_thread(callback, *args, **kwargs)
+        self.synthesizer_factory = synthesizer_factory or RestSynthesizer
 
     async def run(self, job_id: str, control: JobControl) -> Job:
         current = await self._offload(self.repository.get_job, job_id)
@@ -142,9 +138,13 @@ class RestJobRunner:
             account_snapshot.credential_id,
             observer=observe_job_gate,
         ):
+            control.check_cancelled()
+            if control.is_paused:
+                return await self._persist_paused_after_slot_release(job_id)
             job = await self._offload(self.preparer.prepare, job_id)
+            control.check_cancelled()
             if output_extension(job.voice.output_format) == ".mp3":
-                self._ensure_ffmpeg_path()
+                await asyncio.to_thread(self._ensure_ffmpeg_path)
             await self._offload(self._mark_running, job)
             synthesizer = self.synthesizer_factory(api_key, account_snapshot.region)
             chunks_dir = self.jobs_root / job.id / "chunks"
@@ -212,36 +212,44 @@ class RestJobRunner:
                 self._load_recovery_receipts, job, chunks_dir, extension, account_snapshot.region,
             )
             resume_sequences = frozenset(sequence for sequence, _index in recovery_receipts)
-            await run_pending_chunks(
-                job.id,
-                repository=self.repository,
-                gates=self.gates,
-                key_id=account_snapshot.credential_id,
-                worker=synthesize_chunk,
-                control=control,
-                max_concurrency=max_concurrency,
-                network_error_downgrade_after=downgrade_after,
-                endpoint_health=self.gates.endpoint_health,
-                endpoint_key=(
-                    f"{account_snapshot.credential_id}:"
-                    f"{account_snapshot.region}:"
-                    f"{job.voice.short_name}"
-                ),
-                database_executor=self.database_executor,
-                skip_sequences=resume_sequences,
-            )
-            await self._recover_failed_chunks(
-                job=job,
-                key_id=account_snapshot.credential_id,
-                synthesizer=synthesizer,
-                chunks_dir=chunks_dir,
-                extension=extension,
-                control=control,
-                effective_region=account_snapshot.region,
-                recovery_receipts=recovery_receipts,
-            )
+            previous_release_flag = control.release_slot_on_pause
+            control.release_slot_on_pause = True
+            try:
+                await run_pending_chunks(
+                    job.id,
+                    repository=self.repository,
+                    gates=self.gates,
+                    key_id=account_snapshot.credential_id,
+                    worker=synthesize_chunk,
+                    control=control,
+                    max_concurrency=max_concurrency,
+                    network_error_downgrade_after=downgrade_after,
+                    endpoint_health=self.gates.endpoint_health,
+                    endpoint_key=(
+                        f"{account_snapshot.credential_id}:"
+                        f"{account_snapshot.region}:"
+                        f"{job.voice.short_name}"
+                    ),
+                    database_executor=self.database_executor,
+                    skip_sequences=resume_sequences,
+                )
+                await self._recover_failed_chunks(
+                    job=job,
+                    key_id=account_snapshot.credential_id,
+                    synthesizer=synthesizer,
+                    chunks_dir=chunks_dir,
+                    extension=extension,
+                    control=control,
+                    effective_region=account_snapshot.region,
+                    recovery_receipts=recovery_receipts,
+                )
+            except JobPaused:
+                return await self._persist_paused_after_slot_release(job.id)
+            finally:
+                control.release_slot_on_pause = previous_release_flag
+            control.check_cancelled()
             job = await self._offload(self.repository.get_job, job.id)
-            if job.failed_chunks:
+            if job.failed_chunks or job.completed_chunks < job.total_chunks:
                 job.transition(JobStatus.RECOVERABLE_FAILED)
                 job.error_code = "INCOMPLETE_CHUNKS"
                 job.error_message = f"{job.completed_chunks}/{job.total_chunks} chunks completed"
@@ -255,117 +263,15 @@ class RestJobRunner:
                 for chunk in chunks
                 if chunk.status == ChunkStatus.COMPLETED and chunk.output_path is not None
             ]
-            job.transition(JobStatus.MERGING)
-            await self._offload(self.repository.save_job, job)
-            safe_name = safe_output_name(job.display_name)
-            merged_path = job.output_dir / f"{safe_name}_full{extension}"
-            ffmpeg_path = self._ffmpeg_path_for_merge(extension)
-            prepared_merged_path = self.artifact_publisher.staging_path(merged_path)
-            await self._offload(
-                merge_audio,
-                audio_parts,
-                prepared_merged_path,
-                ffmpeg_path=ffmpeg_path,
+            return await self._finalize_audio_and_subtitles(
+                job=job,
+                chunks=chunks,
+                audio_parts=audio_parts,
+                extension=extension,
+                azure_word_paths=None,
+                merge_fn=merge_audio,
+                validate_fn=validate_audio,
             )
-            merged_path = await self._offload(
-                self.artifact_publisher.publish,
-                job_id=job.id,
-                artifact_kind="audio",
-                prepared_path=prepared_merged_path,
-                destination_path=merged_path,
-                validator=validate_audio,
-            )
-            job.merged_path = merged_path
-            if job.subtitle_requested and self.defer_subtitles:
-                job.srt_path = None
-                job.subtitle_source = None
-                job.subtitle_status = SubtitleStatus.PENDING
-                job.subtitle_pipeline_version = SubtitlePipeline.version
-                job.subtitle_timing_source = None
-                job.subtitle_quality = None
-                job.error_code = None
-                job.error_message = None
-                job.zip_path = None
-                job.transition(JobStatus.PACKAGING)
-                job.transition(JobStatus.COMPLETED)
-                await self._offload(self.repository.save_job, job)
-                return job
-            if not job.subtitle_requested:
-                job.srt_path = None
-                job.subtitle_source = None
-                job.subtitle_status = SubtitleStatus.SKIPPED
-                job.subtitle_pipeline_version = None
-                job.subtitle_timing_source = None
-                job.subtitle_quality = None
-                job.error_code = None
-                job.error_message = None
-                job.zip_path = None
-                job.transition(JobStatus.PACKAGING)
-                job.transition(JobStatus.COMPLETED)
-                await self._offload(self.repository.save_job, job)
-                return job
-            job.transition(JobStatus.SUBTITLING)
-            job.subtitle_status = SubtitleStatus.GENERATING
-            job.subtitle_pipeline_version = SubtitlePipeline.version
-            job.subtitle_quality = {
-                "subtitle_renderer": "fast_reliable",
-                "quality_level": "pending",
-                "alignment_progress": {
-                    "stage": "queued",
-                    "event": "queued",
-                    "message": "subtitle alignment queued",
-                    "updated_at": datetime.now(UTC).isoformat(),
-                },
-            }
-            await self._offload(self.repository.save_job, job)
-            srt_path = job.output_dir / f"{safe_name}.srt"
-
-            def on_alignment_progress(event: dict[str, object]) -> None:
-                current = self.repository.get_job(job.id)
-                quality = dict(current.subtitle_quality or {})
-                quality["subtitle_renderer"] = "fast_reliable"
-                quality["quality_level"] = quality.get("quality_level") or "pending"
-                quality["alignment_progress"] = {
-                    **event,
-                    "updated_at": datetime.now(UTC).isoformat(),
-                }
-                current.subtitle_quality = quality
-                current.subtitle_status = SubtitleStatus.GENERATING
-                current.status = JobStatus.SUBTITLING
-                self.repository.save_job(current)
-
-            try:
-                subtitle = await self.subtitle_service.generate(
-                    job=job,
-                    chunks=chunks,
-                    merged_path=merged_path,
-                    srt_path=srt_path,
-                    azure_word_paths=None,
-                    progress_callback=on_alignment_progress,
-                )
-            except Exception as exc:  # keep completed audio recoverable
-                job = await self._offload(self.repository.get_job, job.id)
-                job.srt_path = None
-                job.subtitle_status = SubtitleStatus.NEEDS_REPAIR
-                apply_subtitle_failure_diagnostics(
-                    job,
-                    diagnostics_for_subtitle_error(self.subtitle_service, exc),
-                )
-                job.error_code = "SUBTITLE_ALIGN_FAILED"
-                job.error_message = f"{type(exc).__name__}: {exc}"[:500]
-            else:
-                job = await self._offload(self.repository.get_job, job.id)
-                job.srt_path = subtitle.srt_path
-                job.subtitle_source = subtitle.source
-                job.subtitle_status = SubtitleStatus.COMPLETED
-                job.subtitle_timing_source = subtitle.source
-                job.subtitle_quality = subtitle.quality
-                job.error_code = None
-                job.error_message = None
-            job.zip_path = None
-            job.transition(JobStatus.COMPLETED)
-            await self._offload(self.repository.save_job, job)
-            return job
 
     @staticmethod
     def _recovery_details(
@@ -623,7 +529,15 @@ class RestJobRunner:
                             )
                             if not error.retryable or attempt >= REST_RECOVERY_ATTEMPTS:
                                 raise
-                            await asyncio.sleep(1.5 * (2 ** (attempt - 1)))
+                            retry_after = getattr(error, "retry_after_seconds", None)
+                            backoff = 1.5 * (2 ** (attempt - 1))
+                            delay = (
+                                min(60.0, max(backoff, float(retry_after)))
+                                if retry_after is not None
+                                else backoff
+                            )
+                            await asyncio.sleep(delay)
+                            await control.before_next_chunk()
                         except Exception as error:
                             await self._offload(
                                 self.repository.record_stage_attempt,
@@ -734,33 +648,13 @@ class RestJobRunner:
             await self._offload(self.repository.save_chunk, chunk)
             await self._offload(self.repository.refresh_job_counts, job.id)
 
-    def _ensure_ffmpeg_path(self) -> Path | None:
-        if self.ffmpeg_path is not None and Path(self.ffmpeg_path).is_file():
-            return self.ffmpeg_path
-        if self.ffmpeg_resolver is None:
-            return self.ffmpeg_path
-        self.ffmpeg_path = self.ffmpeg_resolver()
-        return self.ffmpeg_path
-
-    def _ffmpeg_path_for_merge(self, extension: str) -> Path | None:
-        if extension.lower() != ".mp3":
-            return None
-        return self._ensure_ffmpeg_path()
-
-    def _mark_running(self, job: Job) -> None:
-        if job.status == JobStatus.QUEUED:
-            job.transition(JobStatus.PREPARING)
-        if job.status == JobStatus.PREPARING:
-            job.transition(JobStatus.RUNNING)
-            self.repository.save_job(
-                job,
-                command_state={
-                    "queue_reason": "running",
-                    "waiting_gate": "",
-                    "position_hint": 0,
-                    "current_stage": "rest_synthesis",
-                    "local_stage": "running",
-                    "remote_stage": "streaming",
-                    "artifact_stage": "pending",
-                },
-            )
+    async def _persist_paused_after_slot_release(self, job_id: str) -> Job:
+        paused = await self._offload(self.repository.get_job, job_id)
+        if paused.status == JobStatus.PAUSING:
+            paused.transition(JobStatus.PAUSED)
+            await self._offload(self.repository.save_job, paused)
+        elif paused.status == JobStatus.RUNNING:
+            paused.transition(JobStatus.PAUSING)
+            paused.transition(JobStatus.PAUSED)
+            await self._offload(self.repository.save_job, paused)
+        return paused

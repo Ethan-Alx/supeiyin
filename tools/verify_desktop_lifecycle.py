@@ -111,6 +111,31 @@ def _process_tree(root_pid: int) -> set[int]:
 
 
 def _close_main_window(pid: int) -> bool:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    WM_CLOSE = 0x0010
+    matches: list[tuple[int, str]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_cb(hwnd, _lparam):
+        owner_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+        if owner_pid.value != pid or not user32.IsWindowVisible(hwnd):
+            return True
+        buffer = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buffer, 256)
+        title = buffer.value.strip()
+        if title and not title.endswith("-siw"):
+            matches.append((hwnd, title))
+        return True
+
+    user32.EnumWindows(enum_cb, 0)
+    if matches:
+        preferred = next(
+            (hwnd for hwnd, title in matches if "速配音" in title),
+            matches[0][0],
+        )
+        return bool(user32.PostMessageW(preferred, WM_CLOSE, 0, 0))
+
     command = (
         f"$p=Get-Process -Id {pid} -ErrorAction Stop; "
         "if($p.CloseMainWindow()){'closed'}else{'not-closed'}"

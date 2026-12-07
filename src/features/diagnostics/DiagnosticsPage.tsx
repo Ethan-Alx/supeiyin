@@ -554,6 +554,20 @@ export function DiagnosticsPage({
                 setBenchmarkRunning(true);
                 void onRunAlignmentBenchmark()
                   .then(setBenchmark)
+                  .catch((error) => {
+                    setBenchmark({
+                      ok: false,
+                      runtime_dir: diagnostic?.alignment_runtime?.runtime_dir ?? "",
+                      python_path: diagnostic?.alignment_runtime?.python_path ?? "",
+                      alignment_device: "unknown",
+                      device_status: "benchmark_failed",
+                      device_name: null,
+                      device_capability: null,
+                      torch_version: null,
+                      torch_cuda: null,
+                      message: `测速失败：${error instanceof Error ? error.message : String(error)}`
+                    });
+                  })
                   .finally(() => setBenchmarkRunning(false));
               }}
               type="button"

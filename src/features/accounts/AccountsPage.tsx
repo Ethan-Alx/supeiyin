@@ -73,7 +73,14 @@ export function AccountsPage({
   onResetQuotaPeriod: (accountId: string, openingBalance: number, timezone: string) => void;
   onLedgerPageChange: (page: number) => void;
 }) {
-  const [adjustmentCharacters, setAdjustmentCharacters] = useState(0);
+  const [adjustmentInput, setAdjustmentInput] = useState("");
+  const parsedAdjustment = Number(adjustmentInput.trim());
+  const adjustmentCharacters =
+    adjustmentInput.trim() !== "" &&
+    Number.isFinite(parsedAdjustment) &&
+    Number.isInteger(parsedAdjustment)
+      ? parsedAdjustment
+      : 0;
   const [adjustmentNote, setAdjustmentNote] = useState("");
   const [openingBalance, setOpeningBalance] = useState(0);
   const usage = accountDetail?.usage;
@@ -98,6 +105,9 @@ export function AccountsPage({
     status: accountDetail?.health?.status ?? "unknown",
     tone: accountDetail?.health?.tone,
     usage_warning_level: usage?.warning_level,
+    daily_warning_level: usage?.daily_warning_level,
+    today_billable_characters: usage?.today_billable_characters,
+    daily_critical_threshold: usage?.daily_critical_threshold,
     voice_count: accountDetail?.health?.voice_count,
     last_error: accountDetail?.health?.last_error
   });
@@ -500,8 +510,9 @@ export function AccountsPage({
                     <span>差额字符</span>
                     <input
                       type="number"
-                      value={adjustmentCharacters}
-                      onChange={(event) => setAdjustmentCharacters(Number(event.target.value) || 0)}
+                      step={1}
+                      value={adjustmentInput}
+                      onChange={(event) => setAdjustmentInput(event.target.value)}
                       placeholder="例如：-1200 或 3500"
                     />
                   </label>
@@ -521,7 +532,7 @@ export function AccountsPage({
                         adjustmentCharacters,
                         adjustmentNote
                       );
-                      setAdjustmentCharacters(0);
+                      setAdjustmentInput("");
                       setAdjustmentNote("");
                     }}
                     type="button"

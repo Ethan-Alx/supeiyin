@@ -1,0 +1,257 @@
+.small-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px;
+}
+
+.small-card div:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.small-card span {
+  color: #64748b;
+  font-size: 13px;
+}
+
+.selected-card {
+  border-color: #14a085;
+  box-shadow: 0 0 0 2px rgba(20, 160, 133, 0.12);
+}
+
+.account-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(220px, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.usage-card {
+  min-height: auto;
+}
+
+.usage-card.warning {
+  border-color: #f59e0b;
+  background: linear-gradient(180deg, #fffaf0, #fff7e6);
+}
+
+.usage-card.critical {
+  border-color: #ef4444;
+  background: linear-gradient(180deg, #fff5f5, #fff1f2);
+}
+
+.account-key-card {
+  grid-column: 1 / -1;
+  margin-top: 0;
+  padding: 16px;
+  border: 1px solid #dce5ef;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.account-key-card dt,
+.account-key-card dd {
+  min-width: 0;
+}
+
+.account-key-card dd {
+  overflow-wrap: anywhere;
+}
+
+.account-key-card input,
+.account-key-card select {
+  width: 100%;
+  min-width: 0;
+}
+
+.inline-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 800;
+}
+
+.inline-health::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #94a3b8;
+  content: "";
+}
+
+.inline-health.ok::before {
+  background: #19b332;
+}
+
+.inline-health.warning::before {
+  background: #f59e0b;
+}
+
+.inline-health.danger::before {
+  background: #ef4444;
+}
+
+.account-key-card small {
+  display: block;
+  margin-top: 4px;
+  color: #64748b;
+  line-height: 1.45;
+}
+
+.usage-events {
+  grid-column: 1 / -1;
+}
+
+.usage-maintenance-card {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 16px;
+  border: 1px solid #dce5ef;
+  border-radius: 8px;
+  background: #f8fbfe;
+}
+
+.usage-maintenance-card h3,
+.usage-maintenance-card p {
+  margin: 0;
+}
+
+.usage-maintenance-card p {
+  margin-top: 4px;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.usage-maintenance-form {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.6fr) minmax(180px, 1fr) auto;
+  align-items: end;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.usage-maintenance-card > div:last-child .usage-maintenance-form {
+  grid-template-columns: minmax(180px, 1fr) auto;
+}
+
+.usage-ledger-heading,
+.ledger-pagination {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.usage-ledger-heading {
+  justify-content: space-between;
+}
+
+.usage-ledger-heading p {
+  margin: 4px 0 0;
+  color: #64748b;
+  font-size: 13px;
+}
+
+.ledger-pagination span {
+  min-width: 64px;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.usage-events h3 {
+  margin: 4px 0 0;
+}
+
+.usage-ledger {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.ledger-row {
+  overflow: hidden;
+  border: 1px solid #dce5ef;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.ledger-row-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 54px;
+  padding: 10px 12px;
+  background: #fff;
+  color: #1d293b;
+  text-align: left;
+}
+
+.ledger-row-main:hover {
+  background: #f7fbff;
+}
+
+.ledger-row-main span:first-child {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ledger-row-main small {
+  overflow: hidden;
+  color: #64748b;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ledger-events {
+  display: grid;
+  gap: 1px;
+  padding: 8px 12px 12px;
+  background: #f8fbfe;
+}
+
+.ledger-event {
+  display: grid;
+  grid-template-columns:
+    minmax(120px, 1fr) 72px minmax(86px, 0.7fr)
+    minmax(86px, 0.7fr) minmax(120px, 1fr);
+  gap: 12px;
+  min-height: 30px;
+  align-items: center;
+  color: #334155;
+  font-size: 13px;
+}
+
+.ledger-event > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .account-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .usage-maintenance-card {
+    grid-template-columns: 1fr;
+  }
+
+  .usage-maintenance-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .usage-maintenance-form button {
+    justify-self: start;
+  }
+}

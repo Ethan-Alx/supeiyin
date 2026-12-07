@@ -9,7 +9,16 @@ from collections.abc import Sequence
 from supeiyin.subtitles.profiles import language_root
 
 _WHITESPACE_RE = re.compile(r"\s+", flags=re.UNICODE)
+_CJK_ADJACENT_SPACE_RE = re.compile(
+    r"(?<=[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef])\s+"
+    r"|\s+(?=[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef])"
+)
 _ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);")
+
+
+def collapse_cjk_spacing(text: str) -> str:
+    """Remove spaces adjacent to CJK characters while keeping spaces between Latin words."""
+    return _CJK_ADJACENT_SPACE_RE.sub("", text)
 
 
 def canonicalize_subtitle_text(text: str, language: str) -> str:
@@ -24,7 +33,7 @@ def canonicalize_subtitle_text(text: str, language: str) -> str:
     normalized = unicodedata.normalize("NFC", str(text or ""))
     normalized = _WHITESPACE_RE.sub(" ", normalized)
     if language_root(language) in {"zh", "ja"}:
-        normalized = normalized.replace(" ", "")
+        normalized = collapse_cjk_spacing(normalized)
     return normalized.strip()
 
 

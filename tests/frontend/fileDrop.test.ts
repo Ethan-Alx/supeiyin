@@ -149,6 +149,15 @@ test("manuscript-only subtitle drop keeps an existing task name", () => {
   assert.equal(next.inputPath, "D:\\稿件\\story.txt");
 });
 
+test("subtitle bundle drop zone rejects audio files instead of accepting mp3", () => {
+  const rejected = decideFileDrop("subtitle", ["D:\\audio\\voice.mp3"], "subtitle-bundle");
+  assert.equal(rejected.kind, "reject");
+  assert.match(rejected.message, /配音结果 ZIP/);
+  const accepted = decideFileDrop("subtitle", ["D:\\batch\\result.zip"], "subtitle-bundle");
+  assert.equal(accepted.kind, "accept");
+  assert.deepEqual(accepted.assignments, { "subtitle-bundle": "D:\\batch\\result.zip" });
+});
+
 test("desktop app owns exactly one drop subscription and always returns its cleanup", () => {
   const appSource = readFileSync(new URL("../../src/App.tsx", import.meta.url), "utf8");
   const subscriptionCalls = appSource.match(/subscribeDesktopFileDrops\s*\(/g) ?? [];

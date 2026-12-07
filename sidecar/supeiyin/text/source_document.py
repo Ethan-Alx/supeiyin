@@ -108,6 +108,15 @@ class SourceDocument:
     def raw_span_for_canonical_span(self, start: int, end: int) -> tuple[int, int]:
         if start < 0 or end < start or end > len(self.canonical_text):
             raise ValueError("canonical span is outside the source document")
+        if start == end:
+            if not self.span_map:
+                return (0, 0)
+            if start >= len(self.span_map):
+                return (len(self.raw_text), len(self.raw_text))
+            raw_pos = self.span_map[start].raw_start
+            return (raw_pos, raw_pos)
+        if end <= len(self.span_map):
+            return (self.span_map[start].raw_start, self.span_map[end - 1].raw_end)
         entries = [
             item
             for item in self.span_map

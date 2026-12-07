@@ -56,6 +56,10 @@ class JobCancelled(asyncio.CancelledError):
     """Raised at a safe chunk boundary after cancellation is requested."""
 
 
+class JobPaused(Exception):
+    """Raised at a safe chunk boundary when pause should release the job slot."""
+
+
 class JobControl:
     def __init__(self) -> None:
         self._run_event = asyncio.Event()
@@ -64,9 +68,34 @@ class JobControl:
         self._active_chunks = 0
         self._idle_event = asyncio.Event()
         self._idle_event.set()
+        self.release_slot_on_pause = False
+        self._barriers: set[asyncio.Barrier] = set()
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._run_event.is_set() and not self._cancelled
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def register_barrier(self, barrier: asyncio.Barrier) -> None:
+        self._barriers.add(barrier)
+
+    def unregister_barrier(self, barrier: asyncio.Barrier) -> None:
+        self._barriers.discard(barrier)
+
+    def _abort_barriers(self) -> None:
+        for barrier in list(self._barriers):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                continue
+            loop.create_task(barrier.abort())
 
     def pause(self) -> None:
         self._run_event.clear()
+        self._abort_barriers()
 
     def resume(self) -> None:
         self._run_event.set()
@@ -74,8 +103,17 @@ class JobControl:
     def cancel(self) -> None:
         self._cancelled = True
         self._run_event.set()
+        self._abort_barriers()
+
+    def check_cancelled(self) -> None:
+        if self._cancelled:
+            raise JobCancelled()
 
     async def before_next_chunk(self) -> None:
+        if self._cancelled:
+            raise JobCancelled()
+        if not self._run_event.is_set() and self.release_slot_on_pause:
+            raise JobPaused()
         await self._run_event.wait()
         if self._cancelled:
             raise JobCancelled()
@@ -165,6 +203,8 @@ async def run_pending_chunks(
     initial_wave_size = min(max_concurrency, len(eligible_for_attempt))
     initial_wave_sequences = {chunk.sequence for chunk in eligible_for_attempt[:initial_wave_size]}
     initial_wave_barrier = asyncio.Barrier(initial_wave_size) if initial_wave_size > 1 else None
+    if initial_wave_barrier is not None:
+        control.register_barrier(initial_wave_barrier)
     ordered_chunks = sorted(stored_chunks, key=lambda item: item.sequence)
     source_spans: dict[int, tuple[int, int]] = {}
     source_cursor = 0
@@ -236,7 +276,10 @@ async def run_pending_chunks(
                 # request concurrency real instead of serialising starts behind
                 # SQLite executor latency.
                 initial_wave_sequences.remove(chunk.sequence)
-                await initial_wave_barrier.wait()
+                try:
+                    await initial_wave_barrier.wait()
+                except asyncio.BrokenBarrierError:
+                    control.check_cancelled()
             request_started = asyncio.get_running_loop().time()
             try:
                 health_slot = (
@@ -323,7 +366,15 @@ async def run_pending_chunks(
                     )
                 if not error.retryable or chunk.attempt >= max_attempts:
                     break
-                await asyncio.sleep(retry_delay_seconds * (2 ** (chunk.attempt - 1)))
+                retry_after = getattr(error, "retry_after_seconds", None)
+                backoff = retry_delay_seconds * (2 ** (chunk.attempt - 1))
+                delay = (
+                    min(60.0, max(backoff, float(retry_after)))
+                    if retry_after is not None
+                    else backoff
+                )
+                await asyncio.sleep(delay)
+                await control.before_next_chunk()
             else:
                 if endpoint_health is not None and endpoint_key:
                     endpoint_health.record_success(
@@ -389,13 +440,24 @@ async def run_pending_chunks(
                 )
                 break
 
+    paused_at_boundary = False
+
     async def parallel_worker() -> None:
+        nonlocal paused_at_boundary
         while True:
-            chunk = await next_chunk()
+            try:
+                chunk = await next_chunk()
+            except JobPaused:
+                paused_at_boundary = True
+                return
             if chunk is None:
                 return
             async with control.active_chunk():
-                await process_chunk(chunk)
+                try:
+                    await process_chunk(chunk)
+                except JobPaused:
+                    paused_at_boundary = True
+                    return
 
     tasks = [
         asyncio.create_task(parallel_worker(), name=f"tts-chunks-{job_id}-{index}")
@@ -409,6 +471,11 @@ async def run_pending_chunks(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+    finally:
+        if initial_wave_barrier is not None:
+            control.unregister_barrier(initial_wave_barrier)
+    if paused_at_boundary:
+        raise JobPaused()
 
 
 @asynccontextmanager

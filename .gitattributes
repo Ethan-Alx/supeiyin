@@ -6,6 +6,7 @@
 *.md text eol=lf
 *.ps1 text eol=crlf
 *.txt text eol=crlf
+sidecar/requirements-local-subtitle-runtime.txt text eol=lf
 *.png binary
 *.ico binary
 *.exe binary

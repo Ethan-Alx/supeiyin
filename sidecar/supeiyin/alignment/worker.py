@@ -763,6 +763,13 @@ def _accelerated_transcription(model, audio_path, language, *, progress_callback
     finally:
         pipeline = accelerated = None
         gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
         if dll is not None:
             dll.close()
             os.environ["PATH"] = previous_path
@@ -1248,6 +1255,14 @@ def _session_main() -> int:
             main(request["arguments"], model_cache=model_cache)
         except (Exception, SystemExit) as error:
             model_cache.clear()
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             response.update(returncode=1, error=f"{type(error).__name__}: {error}"[-4096:])
         print(json.dumps(response, ensure_ascii=False), flush=True)
     return 0

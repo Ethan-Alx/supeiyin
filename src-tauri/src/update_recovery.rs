@@ -96,20 +96,39 @@ pub fn recover_if_pending(
 
     let had_install = install_absolute.exists();
     if had_install {
-        fs::rename(&install_absolute, &displaced)?;
+        if let Err(error) = rename_with_retry(&install_absolute, &displaced) {
+            let _ = fs::remove_dir_all(&restore);
+            return Err(error);
+        }
     }
-    if let Err(error) = fs::rename(&restore, &install_absolute) {
+    if let Err(error) = rename_with_retry(&restore, &install_absolute) {
         if had_install {
-            let _ = fs::rename(&displaced, &install_absolute);
+            let _ = rename_with_retry(&displaced, &install_absolute);
         }
         let _ = fs::remove_dir_all(&restore);
         return Err(error);
     }
-    if displaced.exists() {
-        fs::remove_dir_all(displaced)?;
-    }
+    // Commit recovery by removing the sentinel first so a locked file inside
+    // the failed directory can never trigger repeated overwrite rollbacks.
     fs::remove_file(sentinel)?;
+    if displaced.exists() {
+        let _ = fs::remove_dir_all(&displaced);
+    }
     Ok(RecoveryOutcome::Restored)
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut last_error: Option<io::Error> = None;
+    for attempt in 0..8 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ from typing import BinaryIO, Protocol
 import httpx
 
 from supeiyin.engine.errors import AzureServiceError, NetworkConnectError, NetworkReadError
-from supeiyin.media.atomic import atomic_replace
+from supeiyin.media.atomic import atomic_replace, file_sha256
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,9 +260,8 @@ class NativeRangeDownloader:
             and existing.get("accepts_ranges") == accepts_ranges
             and len(existing.get("ranges", [])) == len(ranges)
         )
-        if compatible:
+        if compatible and existing is not None:
             manifest = existing
-            assert manifest is not None
             for index, ((start, end), path) in enumerate(zip(ranges, piece_paths, strict=True)):
                 entry = manifest["ranges"][index]
                 if (
@@ -625,12 +624,7 @@ class MultiStrategyDownloader:
         raise NetworkReadError("all download strategies failed: " + " | ".join(errors))
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+_sha256_file = file_sha256
 
 
 async def _cleanup_resume_artifacts(output_path: Path, manifest_path: Path) -> None:

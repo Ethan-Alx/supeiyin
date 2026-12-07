@@ -88,6 +88,19 @@ class EndpointHealthRegistry:
                 state.active -= 1
                 state.condition.notify_all()
 
+    @staticmethod
+    def _notify_waiters(state: _EndpointHealthState) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _wake() -> None:
+            async with state.condition:
+                state.condition.notify_all()
+
+        loop.create_task(_wake())
+
     def record_success(
         self,
         key: str,
@@ -110,6 +123,7 @@ class EndpointHealthRegistry:
         if state.successes >= self.recovery_successes:
             state.current_limit = min(state.initial_limit, state.current_limit + 1)
             state.successes = 0
+        self._notify_waiters(state)
 
     def record_failure(
         self,
@@ -132,6 +146,7 @@ class EndpointHealthRegistry:
         if retry_after_seconds is not None:
             cooldown = max(cooldown, min(self.max_cooldown_seconds, retry_after_seconds))
         state.blocked_until = max(state.blocked_until, time.monotonic() + cooldown)
+        self._notify_waiters(state)
 
     def snapshot(self, key: str) -> dict[str, Any]:
         state = self._states.get(key)
@@ -237,10 +252,10 @@ class SchedulerGates:
                 )
                 await observer(gate, len(self._job_waiters))
         try:
-            await self._global_jobs.acquire()
-            global_acquired = True
             await key_gate.acquire()
             key_acquired = True
+            await self._global_jobs.acquire()
+            global_acquired = True
             if waiting:
                 self._job_waiters = deque(
                     item for item in self._job_waiters if item[0] is not token
@@ -253,10 +268,10 @@ class SchedulerGates:
                 self._job_waiters = deque(
                     item for item in self._job_waiters if item[0] is not token
                 )
-            if key_acquired:
-                key_gate.release()
             if global_acquired:
                 self._global_jobs.release()
+            if key_acquired:
+                key_gate.release()
 
     @asynccontextmanager
     async def request_slot(self, key_id: str) -> AsyncIterator[None]:

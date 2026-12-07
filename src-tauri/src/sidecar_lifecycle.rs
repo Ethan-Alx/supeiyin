@@ -1,4 +1,8 @@
-use std::{path::PathBuf, process::Child, sync::Mutex};
+use std::{
+    path::PathBuf,
+    process::Child,
+    sync::{Condvar, Mutex},
+};
 
 type StopChild = fn(&mut Child, Option<&PathBuf>);
 
@@ -9,6 +13,20 @@ struct SidecarSlot {
     stopping: bool,
 }
 
+struct StoppingResetGuard<'a> {
+    slot: &'a Mutex<SidecarSlot>,
+    cv: &'a Condvar,
+}
+
+impl Drop for StoppingResetGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.stopping = false;
+            self.cv.notify_all();
+        }
+    }
+}
+
 /// Owns the desktop application's single Sidecar generation.
 ///
 /// Tauri exits through `std::process::exit`, so callers must invoke
@@ -17,6 +35,7 @@ struct SidecarSlot {
 #[derive(Debug)]
 pub(crate) struct SidecarLifecycleSupervisor {
     slot: Mutex<SidecarSlot>,
+    stop_finished: Condvar,
     stop_child: StopChild,
 }
 
@@ -24,6 +43,7 @@ impl SidecarLifecycleSupervisor {
     pub(crate) fn new(stop_child: StopChild) -> Self {
         Self {
             slot: Mutex::new(SidecarSlot::default()),
+            stop_finished: Condvar::new(),
             stop_child,
         }
     }
@@ -81,6 +101,12 @@ impl SidecarLifecycleSupervisor {
                 .lock()
                 .map_err(|_| "sidecar lifecycle lock poisoned".to_string())?;
             if slot.stopping {
+                while slot.stopping {
+                    slot = self
+                        .stop_finished
+                        .wait(slot)
+                        .map_err(|_| "sidecar lifecycle lock poisoned".to_string())?;
+                }
                 return Ok(false);
             }
             let had_owned_state = slot.child.is_some() || slot.lock_path.is_some();
@@ -91,6 +117,10 @@ impl SidecarLifecycleSupervisor {
             (slot.child.take(), slot.lock_path.take(), had_owned_state)
         };
 
+        let _reset_guard = StoppingResetGuard {
+            slot: &self.slot,
+            cv: &self.stop_finished,
+        };
         let owns_process = child.is_some();
         if let Some(child) = child.as_mut() {
             (self.stop_child)(child, lock_path.as_ref());
@@ -100,12 +130,6 @@ impl SidecarLifecycleSupervisor {
                 let _ = std::fs::remove_file(path);
             }
         }
-
-        let mut slot = self
-            .slot
-            .lock()
-            .map_err(|_| "sidecar lifecycle lock poisoned".to_string())?;
-        slot.stopping = false;
         Ok(had_owned_state)
     }
 }

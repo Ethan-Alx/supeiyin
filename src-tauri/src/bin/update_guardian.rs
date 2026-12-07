@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -93,16 +95,22 @@ fn validate_transaction_paths(arguments: &Arguments) -> Result<PathBuf, String> 
 
 #[cfg(windows)]
 fn wait_for_installer(pid: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_FAILED};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_FAILED,
+    };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
     };
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if handle.is_null() {
+            let err = GetLastError();
+            if err == ERROR_INVALID_PARAMETER {
+                // Installer already exited before guardian attached; proceed to recovery check.
+                return Ok(());
+            }
             return Err(format!(
-                "could not open installer process {pid} for synchronization: win32={}",
-                GetLastError()
+                "could not open installer process {pid} for synchronization: win32={err}"
             ));
         }
         let wait_result = WaitForSingleObject(handle, INFINITE);
@@ -126,9 +134,35 @@ fn wait_for_installer(_pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn import_registry_backup(path: &Path) {
     if path.is_file() {
-        let _ = Command::new("reg.exe").arg("import").arg(path).status();
+        let _ = hidden_command("reg.exe").arg("import").arg(path).status();
+    }
+}
+
+fn clear_run_once_recovery_entry() {
+    #[cfg(windows)]
+    {
+        let _ = hidden_command("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+                "/v",
+                "SuPeiYinUpdateRecovery",
+                "/f",
+            ])
+            .status();
     }
 }
 
@@ -169,6 +203,7 @@ fn run() -> Result<(), String> {
     }
     match recover_if_pending(&arguments.sentinel, &arguments.backup, &arguments.install) {
         Ok(RecoveryOutcome::Committed) => {
+            clear_run_once_recovery_entry();
             cleanup_committed(&root, &arguments.backup);
             write_report(&root, "committed", None);
             Ok(())
@@ -176,6 +211,7 @@ fn run() -> Result<(), String> {
         Ok(RecoveryOutcome::Restored) => {
             import_registry_backup(&root.join("old-uninstall.reg"));
             import_registry_backup(&root.join("old-product.reg"));
+            clear_run_once_recovery_entry();
             cleanup_committed(&root, &arguments.backup);
             write_report(&root, "restored", None);
             if arguments.relaunch.is_file() {

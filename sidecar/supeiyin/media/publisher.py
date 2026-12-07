@@ -185,27 +185,27 @@ class ArtifactPublisher:
             "completed_job_ids": [],
         }
         cursor: tuple[str, str] | None = None
-        while True:
-            publications = self.ledger.list_recoverable_artifact_publications(
-                job_id=job_id,
-                limit=limit,
-                after=cursor,
-            )
-            if not publications:
-                break
-            for publication in publications:
-                outcome = self._recover_one(publication)
-                result[outcome] = int(result[outcome]) + 1
-                if outcome == "completed":
-                    completed_job_ids = result["completed_job_ids"]
-                    assert isinstance(completed_job_ids, list)
-                    if publication["job_id"] is not None:
-                        completed_job_ids.append(str(publication["job_id"]))
-            last = publications[-1]
-            cursor = (str(last["created_at"]), str(last["id"]))
-        completed_job_ids = result["completed_job_ids"]
-        assert isinstance(completed_job_ids, list)
-        result["completed_job_ids"] = sorted(set(completed_job_ids))
+        with self._publication_lock:
+            while True:
+                publications = self.ledger.list_recoverable_artifact_publications(
+                    job_id=job_id,
+                    limit=limit,
+                    after=cursor,
+                )
+                if not publications:
+                    break
+                for publication in publications:
+                    outcome = self._recover_one(publication)
+                    result[outcome] = int(result[outcome]) + 1
+                    if outcome == "completed":
+                        completed_job_ids = result["completed_job_ids"]
+                        if isinstance(completed_job_ids, list) and publication["job_id"] is not None:
+                            completed_job_ids.append(str(publication["job_id"]))
+                last = publications[-1]
+                cursor = (str(last["created_at"]), str(last["id"]))
+            completed_job_ids = result["completed_job_ids"]
+            if isinstance(completed_job_ids, list):
+                result["completed_job_ids"] = sorted(set(completed_job_ids))
         return result
 
     def recover_to(self, publication_id: str, destination_path: Path) -> Path:

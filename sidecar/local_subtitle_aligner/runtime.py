@@ -905,11 +905,10 @@ class ResourceManager:
             return RuntimeHealth(False, f"缺少运行环境 Python: {runtime_python}")
         check_code = (
             "import importlib.util\n"
-            "missing=[name for name in ('stable_whisper','torch','docx','faster_whisper','ctranslate2') "
+            "missing=[name for name in ('stable_whisper','torch','faster_whisper','ctranslate2') "
             "if importlib.util.find_spec(name) is None]\n"
             "if missing:\n"
             "    raise SystemExit('missing packages: ' + ', '.join(missing))\n"
-            "import docx\n"
             "import torch\n"
             "cuda_available=False\n"
             "cuda_usable=False\n"
@@ -977,6 +976,15 @@ class ResourceManager:
             return RuntimeHealth(False, f"运行环境健康检查失败: {exc}")
         if completed.returncode == 0:
             detail = (completed.stdout or "").strip()
+            if (
+                require_cuda
+                and "cuda_usable=yes" not in detail
+                and "CPU fallback" not in detail
+            ):
+                return RuntimeHealth(
+                    False,
+                    detail or "CUDA 运行环境不可用（cuda_usable=no）",
+                )
             return RuntimeHealth(True, detail or "运行环境可用")
         detail = (completed.stderr or completed.stdout or "").strip()
         return RuntimeHealth(False, detail or f"健康检查退出码 {completed.returncode}")

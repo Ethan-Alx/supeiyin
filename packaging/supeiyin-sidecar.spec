@@ -3,6 +3,8 @@
 import shutil
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 block_cipher = None
 app_root = Path(SPECPATH).parent
 sidecar_root = app_root / "sidecar"
@@ -76,6 +78,7 @@ a = Analysis(
         "uvicorn.lifespan.on",
         "uvicorn.loops.auto",
         "uvicorn.protocols.http.auto",
+        *collect_submodules("supeiyin"),
     ],
     hookspath=[],
     hooksconfig={},

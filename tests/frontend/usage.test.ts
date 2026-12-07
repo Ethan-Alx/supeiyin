@@ -54,7 +54,11 @@ test("account usage UI exposes adjustments, manual periods, and ledger paginatio
     join(process.cwd(), "src", "features", "accounts", "AccountsPage.tsx"),
     "utf-8",
   );
-  const stylesSource = readFileSync(join(process.cwd(), "src", "styles.css"), "utf-8");
+  const stylesEntry = join(process.cwd(), "src", "styles.css");
+  const stylesSource = readFileSync(stylesEntry, "utf-8").replace(
+    /@import\s+["']([^"']+)["'];/g,
+    (_match, rel: string) => readFileSync(join(stylesEntry, "..", rel), "utf-8"),
+  );
 
   assert.match(apiSource, /createUsageAdjustment:/);
   assert.match(apiSource, /resetQuotaPeriod:/);
