@@ -47,6 +47,7 @@ test(`switching tasks isolates evidence with ${failedEvidence} unavailable`, asy
   await page.goto("/");
   await page.getByRole("button", { name: "任务", exact: true }).click();
   await page.getByRole("cell", { name: "第一份稿件", exact: true }).click();
+  await page.getByText("高级诊断", { exact: true }).click();
   await expect(page.getByText("first-stage-failure", { exact: true })).toBeVisible();
   await expect(page.getByText(/first-candidate-provider/)).toBeVisible();
   try {
@@ -113,6 +114,7 @@ test("same-revision summaries preserve full quality but explicit null clears it"
   await page.goto("/");
   await page.getByRole("button", { name: "任务", exact: true }).click();
   await page.getByRole("cell", { name: "完整详情任务", exact: true }).click();
+  await page.getByText("高级诊断", { exact: true }).click();
   await expect(page.getByText(/candidate-5/)).toBeVisible();
   await expect(page.getByText(/full-detail-warning-six/)).toBeVisible();
   holdDetails = true;
@@ -167,6 +169,7 @@ for (const staleSource of ["detail", "summary"] as const) {
       await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
     });
     await page.goto("/");
+    await page.getByRole("button", { name: "全部任务", exact: true }).click();
     const currentCell = page.getByRole("cell", { name: "当前任务版本", exact: true });
     await expect(currentCell).toBeVisible();
     releaseDetail();

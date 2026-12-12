@@ -202,7 +202,7 @@
   width: 16px;
   height: 16px;
   margin-top: 3px;
-  accent-color: #0f9f98;
+  accent-color: var(--accent);
 }
 
 .toggle-row span {
@@ -268,8 +268,8 @@
 }
 
 .is-active-filter {
-  border-color: #0e9a98;
-  color: #007f82;
+  border-color: var(--accent);
+  color: var(--accent);
   background: #e5f7f5;
 }
 
@@ -314,8 +314,9 @@
 }
 
 .voice-row.is-active {
-  border-color: #0e9a98;
-  box-shadow: inset 4px 0 0 #0e9a98;
+  border-color: var(--accent);
+  background: #f3f7ff;
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .voice-main {

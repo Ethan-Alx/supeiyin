@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import difflib
+import gc
 import hashlib
 import json
 import math

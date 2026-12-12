@@ -44,8 +44,8 @@ export function useAccountsState(params: {
 }) {
   const { form, setForm, setActiveNav, setToast, openOutputPath } = params;
   const [accounts, setAccounts] = useState<AzureAccount[]>([]);
-  const [accountDetail, setAccountDetail] = useState<AzureAccountDetail | null>(null);
-  const [accountLedger, setAccountLedger] = useState<AccountUsageLedger | null>(null);
+  const [loadedDetail, setAccountDetail] = useState<AzureAccountDetail | null>(null);
+  const [loadedLedger, setAccountLedger] = useState<AccountUsageLedger | null>(null);
   const [accountLedgerPage, setAccountLedgerPage] = useState(1);
   const [expandedLedgerJobId, setExpandedLedgerJobId] = useState("");
   const [ledgerEvents, setLedgerEvents] = useState<AccountUsageEvent[]>([]);
@@ -60,7 +60,7 @@ export function useAccountsState(params: {
     resetCycle: "none",
     note: "",
   });
-  const [voices, setVoices] = useState<AzureVoice[]>([]);
+  const [loadedVoices, setVoices] = useState<AzureVoice[]>([]);
   const [favoriteVoices, setFavoriteVoices] = useState<Set<string>>(readFavoriteVoices);
   const [resourceLoadState, setResourceLoadState] =
     useState<ResourceLoadState>("loading_local");
@@ -70,11 +70,18 @@ export function useAccountsState(params: {
   const voicesRefreshRequestSeqRef = useRef(0);
   const pendingAccountSubmissionRef = useRef<PendingSubmission | null>(null);
 
-  const voiceAccountId = form.accountId || accounts[0]?.id || "";
   const selectedAccount = useMemo(
     () => accounts.find((account) => account.id === form.accountId) ?? accounts[0],
     [accounts, form.accountId],
   );
+  const voiceAccountId = selectedAccount?.id || "";
+  const currentAccount = useRef(voiceAccountId);
+  currentAccount.current = voiceAccountId;
+  const [ledgerOwner, setLedgerOwner] = useState("");
+  const [voicesOwner, setVoicesOwner] = useState("");
+  const accountDetail = loadedDetail?.id === voiceAccountId ? loadedDetail : null;
+  const accountLedger = ledgerOwner === voiceAccountId ? loadedLedger : null;
+  const voices = voicesOwner === voiceAccountId ? loadedVoices : [];
   const selectedVoice = useMemo(
     () => voices.find((voice) => voice.short_name === form.voice) ?? voices[0],
     [voices, form.voice],
@@ -82,6 +89,12 @@ export function useAccountsState(params: {
 
   useEffect(() => {
     const accountId = voiceAccountId;
+    const seq = ++voicesRefreshRequestSeqRef.current;
+    const stale = () => seq !== voicesRefreshRequestSeqRef.current ||
+      accountId !== currentAccount.current;
+    setVoicesOwner("");
+    setLedgerEvents([]);
+    setExpandedLedgerJobId("");
     if (!accountId) {
       setVoices([]);
       setResourceLoadState("local_loaded");
@@ -89,15 +102,17 @@ export function useAccountsState(params: {
     }
     let cancelled = false;
     const applyVoiceCatalog = (nextVoices: AzureVoice[]) => {
-      if (cancelled) return;
+      if (cancelled || stale()) return;
+      setVoicesOwner(accountId);
       setVoices(nextVoices);
       setForm((current) => {
         if (nextVoices.some((voice) => voice.short_name === current.voice)) {
           return current;
         }
-        const nextVoice = nextVoices[0];
+        const nextVoice = nextVoices.find(v => v.locale === current.language) ?? nextVoices[0];
         return {
           ...current,
+          language: nextVoice?.locale || current.language,
           voice: nextVoice?.short_name ?? current.voice,
           style: safeStyleForVoice(current.style, nextVoice?.styles),
         };
@@ -110,13 +125,13 @@ export function useAccountsState(params: {
       } catch {
         applyVoiceCatalog([]);
       }
-      if (cancelled) return;
+      if (cancelled || stale()) return;
       try {
         const liveVoices = await api.voices(accountId, true);
         applyVoiceCatalog(liveVoices);
-        if (!cancelled) setResourceLoadState("azure_ready");
+        if (!cancelled && !stale()) setResourceLoadState("azure_ready");
       } catch (error: unknown) {
-        if (cancelled) return;
+        if (cancelled || stale()) return;
         setResourceLoadState("azure_error");
         setToast(
           `Azure 音色后台验证失败，继续使用本地缓存：${error instanceof Error ? error.message : String(error)}`,
@@ -129,53 +144,15 @@ export function useAccountsState(params: {
   }, [voiceAccountId]);
 
   useEffect(() => {
-    if (!selectedAccount) {
+    if (!voiceAccountId) {
       setAccountDetail(null);
       setAccountLedger(null);
       setAccountLedgerPage(1);
-      setLedgerEvents([]);
       return;
     }
-    let cancelled = false;
-    void api
-      .account(selectedAccount.id)
-      .then((detail) => {
-        if (!cancelled) {
-          setAccountDetail(detail);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setAccountDetail(null);
-          setToast(
-            `账号详情刷新失败：${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedAccount?.id]);
-
-  useEffect(() => {
-    if (!selectedAccount) return;
-    let cancelled = false;
-    void api
-      .accountUsageLedger(selectedAccount.id, accountLedgerPage)
-      .then((ledger) => {
-        if (!cancelled) setAccountLedger(ledger);
-      })
-      .catch(() => {
-        if (!cancelled) setAccountLedger(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    selectedAccount?.id,
-    accountLedgerPage,
-    accountDetail?.usage?.total_characters,
-  ]);
+    void refreshAccountUsage(voiceAccountId, accountLedgerPage, true);
+    return () => { ++accountUsageRequestSeqRef.current; };
+  }, [voiceAccountId, accountLedgerPage]);
 
   useEffect(() => {
     if (!selectedAccount || !expandedLedgerJobId) {
@@ -214,22 +191,35 @@ export function useAccountsState(params: {
   async function refreshAccountUsage(
     accountId: string,
     ledgerPage = accountLedgerPage,
+    interactive = false,
   ) {
-    const requestSeq = ++accountUsageRequestSeqRef.current;
-    try {
-      const [detail, ledger] = await Promise.all([
-        api.account(accountId),
-        api.accountUsageLedger(accountId, ledgerPage),
-      ]);
-      if (accountUsageRequestSeqRef.current !== requestSeq) {
-        return;
-      }
-      setAccountDetail(detail);
-      setAccountLedger(ledger);
-      setAccountLedgerPage(ledger.page);
-    } catch {
-      // Do not interrupt task polling when only the ledger refresh fails.
-    }
+    if (currentAccount.current !== accountId) return;
+    const seq = ++accountUsageRequestSeqRef.current;
+    const current = () => accountUsageRequestSeqRef.current === seq &&
+      currentAccount.current === accountId;
+    await Promise.all([
+      api.account(accountId).then(detail => {
+        if (current() && detail.id === accountId) setAccountDetail(detail);
+      }).catch(() => {
+        if (interactive && current()) {
+          setAccountDetail(null);
+          setToast("账号详情刷新失败，请重试");
+        }
+      }),
+      api.accountUsageLedger(accountId, ledgerPage).then(ledger => {
+        if (!current()) return;
+        setLedgerOwner(accountId);
+        setAccountLedger(ledger);
+      }).catch(() => {
+        if (interactive && current()) setAccountLedger(null);
+      }),
+    ]);
+  }
+
+  function canWriteUsage(accountId: string) {
+    if (accountId === currentAccount.current && accountDetail?.id === accountId) return true;
+    setToast("账号已切换，请核对当前账号后重试");
+    return false;
   }
 
   async function createUsageAdjustment(
@@ -237,6 +227,7 @@ export function useAccountsState(params: {
     characters: number,
     note: string,
   ) {
+    if (!canWriteUsage(accountId)) return;
     if (!Number.isFinite(characters) || characters === 0) {
       setToast("人工校准字符必须是非零整数");
       return;
@@ -246,6 +237,7 @@ export function useAccountsState(params: {
         characters: Math.trunc(characters),
         note: note.trim(),
       });
+      if (currentAccount.current !== accountId) return;
       setAccountLedgerPage(1);
       await refreshAccountUsage(accountId, 1);
       setToast(
@@ -263,6 +255,7 @@ export function useAccountsState(params: {
     openingBalance: number,
     timezone: string,
   ) {
+    if (!canWriteUsage(accountId)) return;
     if (!Number.isFinite(openingBalance) || openingBalance < 0) {
       setToast("新账期起始用量不能小于 0");
       return;
@@ -272,6 +265,7 @@ export function useAccountsState(params: {
         opening_balance: Math.trunc(openingBalance),
         timezone,
       });
+      if (currentAccount.current !== accountId) return;
       setAccountLedgerPage(1);
       await refreshAccountUsage(accountId, 1);
       setExpandedLedgerJobId("");
@@ -449,14 +443,15 @@ export function useAccountsState(params: {
     setResourceLoadState("azure_validating");
     try {
       const nextVoices = await api.voices(targetAccountId, true);
-      if (voicesRefreshRequestSeqRef.current !== requestSeq) {
+      if (currentAccount.current !== targetAccountId || voicesRefreshRequestSeqRef.current !== requestSeq) {
         return;
       }
+      setVoicesOwner(targetAccountId);
       setVoices(nextVoices);
       setResourceLoadState("azure_ready");
       setToast(`音色目录已刷新：当前账号返回 ${nextVoices.length} 个音色`);
     } catch (error) {
-      if (voicesRefreshRequestSeqRef.current !== requestSeq) {
+      if (currentAccount.current !== targetAccountId || voicesRefreshRequestSeqRef.current !== requestSeq) {
         return;
       }
       setResourceLoadState("azure_error");
@@ -466,7 +461,7 @@ export function useAccountsState(params: {
     }
   }
 
-  async function previewVoice(voice?: AzureVoice) {
+  async function previewVoice(voice?: AzureVoice, sample?: string) {
     if (!selectedAccount) {
       setToast("请先添加并选择 Azure 账号");
       setActiveNav("accounts");
@@ -485,7 +480,7 @@ export function useAccountsState(params: {
     const language = targetVoice.locale || form.language;
     const style = safeStyleForVoice(form.style, targetVoice.styles);
     const previewText = (
-      form.previewText.trim() || previewTextFor(language)
+      sample?.trim() || form.previewText.trim() || previewTextFor(language)
     ).slice(0, PREVIEW_TEXT_LIMIT);
     try {
       setToast(`正在生成试听：${targetVoice.short_name}`);

@@ -32,6 +32,32 @@ from supeiyin.persistence.recovery_store import (
 )
 
 
+_ACTIVE = """(status IN ('queued','preparing','running','downloading','validating',
+    'merging','subtitling','packaging','pausing','cancelling','retry_wait')
+    OR (status = 'completed' AND subtitle_status IN ('pending', 'generating')))"""
+_QUEUED = """(status = 'queued' OR (status IN ('completed', 'subtitling') AND
+    (subtitle_status = 'pending' OR (subtitle_status = 'generating' AND
+    COALESCE(json_extract(CASE WHEN json_valid(subtitle_quality_json)
+    THEN subtitle_quality_json END, '$.alignment_progress.stage'), '')
+    IN ('queued', 'waiting_subtitle_slot')))))"""
+_SEARCH_LABEL = """CASE status
+    WHEN 'running' THEN '合成中' WHEN 'queued' THEN '排队中' WHEN 'preparing' THEN '准备中'
+    WHEN 'downloading' THEN '下载中' WHEN 'validating' THEN '校验中' WHEN 'merging' THEN '合并中'
+    WHEN 'subtitling' THEN '字幕中' WHEN 'packaging' THEN '打包中' WHEN 'pausing' THEN '暂停中'
+    WHEN 'paused' THEN '已暂停' WHEN 'cancelling' THEN '取消中' WHEN 'cancelled' THEN '已取消'
+    WHEN 'retry_wait' THEN '等待重试' WHEN 'recoverable_failed' THEN '缺失分段，可补跑'
+    WHEN 'failed' THEN '失败' WHEN 'interrupted' THEN '已中断'
+    WHEN 'completed' THEN '已完成 音频完成' ELSE '' END || ' ' || CASE subtitle_status
+    WHEN 'pending' THEN CASE WHEN status='completed' THEN '字幕等待匹配 字幕排队中'
+        ELSE '未生成' END WHEN 'generating' THEN '字幕匹配中 字幕生成中'
+    WHEN 'needs_repair' THEN CASE
+        WHEN subtitle_quality_json LIKE '%"quality_level":"cancelled"%' THEN '字幕已取消'
+        WHEN subtitle_quality_json LIKE '%"quality_level":"interrupted"%' THEN '字幕已中断'
+        ELSE '字幕待修复' END
+    WHEN 'completed' THEN '字幕已完成 音频+字幕完成' WHEN 'skipped' THEN '字幕未请求'
+    ELSE '' END"""
+
+
 class JobsStoreMixin(ChunksStoreMixin, RecoveryStoreMixin):
     def create_job(
         self,
@@ -264,12 +290,9 @@ class JobsStoreMixin(ChunksStoreMixin, RecoveryStoreMixin):
         params: list[object] = []
 
         if status_filter == "active":
-            where_clauses.append(
-                "status IN ('queued','preparing','running','downloading','validating',"
-                "'merging','subtitling','packaging','pausing','cancelling','retry_wait')"
-            )
+            where_clauses.append(_ACTIVE)
         elif status_filter == "completed":
-            where_clauses.append("status = 'completed'")
+            where_clauses.append(f"status = 'completed' AND NOT {_ACTIVE}")
         elif status_filter == "failed":
             where_clauses.append("status IN ('failed','recoverable_failed','interrupted')")
         elif status_filter == "needs_repair":
@@ -277,29 +300,24 @@ class JobsStoreMixin(ChunksStoreMixin, RecoveryStoreMixin):
 
         normalized_query = query.strip()
         if normalized_query:
-            like = f"%{normalized_query}%"
-            where_clauses.append(
-                "("
-                "display_name LIKE ? OR id LIKE ? OR language LIKE ? OR mode LIKE ? "
-                "OR status LIKE ? OR subtitle_status LIKE ? OR voice_json LIKE ?"
-                ")"
-            )
-            params.extend([like, like, like, like, like, like, like])
+            columns = ("display_name", "id", "language", "mode", "status", "subtitle_status",
+                       "voice_json", _SEARCH_LABEL)
+            where_clauses.append("(" + " OR ".join(
+                f"instr(lower(({column})), lower(?)) > 0" for column in columns
+            ) + ")")
+            params.extend([normalized_query] * len(columns))
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        active_order = (
-            "CASE WHEN status IN ('queued','preparing','running','downloading',"
-            "'validating','merging','subtitling','packaging','pausing','cancelling',"
-            "'retry_wait') THEN 0 ELSE 1 END, "
-            if active_first
-            else ""
-        )
-
+        active_order = f"CASE WHEN {_ACTIVE} THEN 0 ELSE 1 END, " if active_first else ""
         with self._connect() as connection:
-            total_row = connection.execute(
-                f"SELECT COUNT(*) AS total FROM jobs {where_sql}",
-                params,
+            totals = connection.execute(
+                f"""SELECT COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE {_ACTIVE}) AS active,
+                    COUNT(*) FILTER (WHERE {_ACTIVE} AND {_QUEUED}) AS queued FROM jobs"""
             ).fetchone()
+            total_row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM jobs {where_sql}", params,
+            ).fetchone() if where_sql else totals
             rows = connection.execute(
                 f"""
                 SELECT *
@@ -313,6 +331,9 @@ class JobsStoreMixin(ChunksStoreMixin, RecoveryStoreMixin):
         return {
             "page": page,
             "page_size": page_size,
+            "running_count": totals["active"] - totals["queued"],
+            "queued_count": totals["queued"],
+            "all_count": totals["total"],
             "total": int(total_row["total"] if total_row else 0),
             "items": [self._job_from_row(row) for row in rows],
         }

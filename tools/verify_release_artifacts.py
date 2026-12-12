@@ -211,7 +211,8 @@ def _signature_status(path: Path) -> dict[str, str | None]:
 
     script = r"""
 Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
-$p = [Console]::In.ReadToEnd().Trim()
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$p = $env:SUPEIYIN_SIGNATURE_FILE
 $s = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $p
 $subject = $null
 if ($s.SignerCertificate) { $subject = $s.SignerCertificate.Subject }
@@ -233,10 +234,12 @@ if ($s.SignerCertificate) { $subject = $s.SignerCertificate.Subject }
         signature_environment = {
             **os.environ,
             "PSModulePath": str(powershell_modules),
+            # Windows preserves Unicode environment values across console code pages.
+            "SUPEIYIN_SIGNATURE_FILE": str(path),
         }
         completed = subprocess.run(
             [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-            input=str(path),
+            encoding="utf-8",
             capture_output=True,
             text=True,
             timeout=15,

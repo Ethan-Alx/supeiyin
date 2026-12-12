@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Response, status
 
 from supeiyin.api.context import AppContext
@@ -57,6 +58,39 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
     preflight_diagnostics = ctx.preflight_diagnostics
     batch_capability_cache = ctx.batch_capability_cache
     feature_flags = ctx.feature_flags
+
+    async def commit_and_dispatch(job, scope, payload, fingerprint, inline_path):
+        # A cancelled HTTP waiter must never undo a committed worker-thread write.
+        # Keep dispatch on the owner loop, outside the rollback cleanup block.
+        try:
+            await database_executor.run(
+                repository.create_job,
+                job,
+                command_scope=scope if payload.client_request_id else None,
+                client_request_id=payload.client_request_id,
+                payload_fingerprint=fingerprint if payload.client_request_id else None,
+            )
+        except Exception:
+            if inline_path:
+                inline_path.unlink(missing_ok=True)
+            raise
+        if job_manager is not None:
+            if scope == "synthesis":
+                job_manager.submit(job.id)
+            else:
+                job_manager.prepare_subtitle_import(job.id)
+
+    async def accept(job, scope, payload, fingerprint, inline_path):
+        task = asyncio.create_task(
+            commit_and_dispatch(job, scope, payload, fingerprint, inline_path)
+        )
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Also drain short-lived pipe event loops before they shut down.
+            with CancelScope(shield=True):
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            raise
 
     @router.post("/capabilities/batch/clear")
     async def clear_batch_capability_cache() -> dict[str, object]:
@@ -279,18 +313,8 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
             job.id = idempotent_job_id
         job.transition(JobStatus.QUEUED)
         try:
-            await database_executor.run(
-                repository.create_job,
-                job,
-                command_scope="synthesis" if payload.client_request_id else None,
-                client_request_id=payload.client_request_id,
-                payload_fingerprint=(payload_fingerprint if payload.client_request_id else None),
-            )
+            await accept(job, "synthesis", payload, payload_fingerprint, inline_input_path)
         except sqlite3.IntegrityError as exc:
-            if inline_input_path is not None:
-                inline_input_path.unlink(missing_ok=True)
-            if subtitle_source_path is not None:
-                subtitle_source_path.unlink(missing_ok=True)
             if idempotent_job_id is None:
                 raise
             existing_job = await database_executor.run(
@@ -312,14 +336,6 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
                 include_chunks=False,
                 include_quality=False,
             )
-        except BaseException:
-            if inline_input_path is not None:
-                inline_input_path.unlink(missing_ok=True)
-            if subtitle_source_path is not None:
-                subtitle_source_path.unlink(missing_ok=True)
-            raise
-        if job_manager is not None:
-            job_manager.submit(job.id)
         return await _serialize_job_async(
             job,
             repository,
@@ -476,16 +492,8 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
         job.revision += 1
         job.updated_at = datetime.now(UTC)
         try:
-            await database_executor.run(
-                repository.create_job,
-                job,
-                command_scope="subtitle" if payload.client_request_id else None,
-                client_request_id=payload.client_request_id,
-                payload_fingerprint=(payload_fingerprint if payload.client_request_id else None),
-            )
+            await accept(job, "subtitle", payload, payload_fingerprint, inline_input_path)
         except sqlite3.IntegrityError as exc:
-            if inline_input_path is not None:
-                inline_input_path.unlink(missing_ok=True)
             if idempotent_job_id is None:
                 raise
             existing_job = await database_executor.run(
@@ -505,11 +513,6 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
                 repository,
                 batch_capability_cache,
             )
-        except BaseException:
-            if inline_input_path is not None:
-                inline_input_path.unlink(missing_ok=True)
-            raise
-        job_manager.prepare_subtitle_import(job.id)
         return await _serialize_job_async(
             repository.get_job(job.id),
             repository,
@@ -562,6 +565,9 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
                 "page": result["page"],
                 "page_size": result["page_size"],
                 "total": result["total"],
+                "running_count": result["running_count"],
+                "queued_count": result["queued_count"],
+                "all_count": result["all_count"],
                 "items": [
                     _serialize_job(
                         job,
@@ -729,7 +735,9 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
             raise HTTPException(status_code=503, detail="job manager is unavailable")
         try:
             return await _serialize_job_async(
-                job_manager.save_locked_artifact_as(job_id, payload.destination_path),
+                await asyncio.to_thread(
+                    job_manager.save_locked_artifact_as, job_id, payload.destination_path
+                ),
                 repository,
                 batch_capability_cache,
             )
@@ -805,7 +813,11 @@ def build_jobs_router(ctx: AppContext) -> APIRouter:
         if job_manager is None:
             raise HTTPException(status_code=503, detail="job manager is unavailable")
         try:
-            job_manager.delete(job_id)
+            delete_async = getattr(job_manager, "delete_async", None)
+            if delete_async:
+                await delete_async(job_id)
+            else:
+                job_manager.delete(job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except InvalidTransition as exc:

@@ -279,6 +279,7 @@ export function SubtitleOnlyPage({
 
       <TaskList
         compact
+        subtitleMode
         jobs={jobs}
         queuedCount={queuedCount}
         runningCount={runningCount}

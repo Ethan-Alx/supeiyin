@@ -12,8 +12,18 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from supeiyin.domain.models import InvalidTransition
 from supeiyin.media.atomic import atomic_replace
 from supeiyin.media.windows_locks import windows_locking_processes
+
+
+def same_file(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.samefile(b)
+    except FileNotFoundError:
+        return False
 
 
 class PublicationLedger(Protocol):
@@ -91,7 +101,7 @@ class ArtifactPublisher:
         validator: Callable[[Path], object],
     ) -> Path:
         prepared = Path(prepared_path)
-        destination = self._resolve_destination(job_id, Path(destination_path))
+        destination = self._resolve_destination(job_id, Path(destination_path), artifact_kind)
         if prepared.parent.resolve() != destination.parent.resolve():
             raise ValueError("prepared artifact and destination must share a directory")
         validator(prepared)
@@ -135,12 +145,18 @@ class ArtifactPublisher:
         )
         return destination
 
-    def _resolve_destination(self, job_id: str | None, requested: Path) -> Path:
+    def _resolve_destination(
+        self, job_id: str | None, requested: Path, kind: str
+    ) -> Path:
         if not requested.exists():
             return requested
         if job_id is not None:
             prior = self.ledger.list_artifact_publications(job_id)
-            if any(Path(str(item.get("destination_path", ""))) == requested for item in prior):
+            if any(
+                item.get("artifact_kind") == kind
+                and Path(str(item.get("destination_path", ""))) == requested
+                for item in prior
+            ):
                 return requested
         index = 2
         while True:
@@ -219,11 +235,25 @@ class ArtifactPublisher:
             if not self._matches_identity(prepared, byte_size=byte_size, sha256=sha256):
                 raise FileNotFoundError("verified temporary artifact is unavailable")
             requested = Path(destination_path)
+            kind = str(publication["artifact_kind"])
+            expected = Path(str(publication["destination_path"])).suffix.lower()
+            if kind == "subtitle":
+                expected = ".srt"
+            if not expected or requested.suffix.lower() != expected:
+                raise InvalidTransition(f"另存文件必须使用 {expected} 扩展名")
+            if publication["state"] != "destination_locked":
+                raise InvalidTransition("该文件已处理，请刷新任务")
+            job_id = str(publication["job_id"]) if publication.get("job_id") else None
+            if job_id:
+                for item in self.ledger.list_artifact_publications(job_id):
+                    if item["artifact_kind"] != kind and same_file(
+                        requested, Path(str(item["destination_path"]))
+                    ):
+                        raise InvalidTransition("不能覆盖其他类型的成品")
+            if same_file(requested, prepared):
+                raise InvalidTransition("不能覆盖临时文件")
             requested.parent.mkdir(parents=True, exist_ok=True)
-            destination = self._resolve_destination(
-                str(publication["job_id"]) if publication.get("job_id") else None,
-                requested,
-            )
+            destination = self._resolve_destination(job_id, requested, kind)
             target_prepared = self.staging_path(destination)
             shutil.copy2(prepared, target_prepared)
             self._flush(target_prepared)

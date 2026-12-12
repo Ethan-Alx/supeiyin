@@ -12,6 +12,9 @@ import type {
   UsageAdjustmentPayload,
 } from "./types";
 
+import { selectVisibleJobs } from "./jobs";
+import type { TaskStatusFilter } from "./jobs";
+
 const now = new Date().toISOString();
 
 let mockAccounts: AzureAccount[] = [
@@ -166,7 +169,7 @@ let mockJobs: TtsJob[] = [
 
 export async function mockRequest<T>(path: string, init?: RequestInit): Promise<T> {
   await new Promise((resolve) => window.setTimeout(resolve, 120));
-  if (path === "/accounts") {
+  if (path === "/accounts" && (!init?.method || init.method === "GET")) {
     return mockAccounts as T;
   }
   if (path === "/jobs/preflight" && init?.method === "POST") {
@@ -367,13 +370,17 @@ export async function mockRequest<T>(path: string, init?: RequestInit): Promise<
     const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
     const pageSize = Math.max(1, Number(url.searchParams.get("page_size") ?? 80));
     const offset = (page - 1) * pageSize;
-    const items = [...mockJobs]
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
-      .slice(offset, offset + pageSize);
+    const filtered = selectVisibleJobs(mockJobs, {
+      query: url.searchParams.get("query") ?? "",
+      status: (url.searchParams.get("status_filter") || "all") as TaskStatusFilter,
+      limit: mockJobs.length
+    });
+    const items = filtered.slice(offset, offset + pageSize);
     return {
       page,
       page_size: pageSize,
-      total: mockJobs.length,
+      total: filtered.length,
+      all_count: mockJobs.length,
       items
     } as T;
   }

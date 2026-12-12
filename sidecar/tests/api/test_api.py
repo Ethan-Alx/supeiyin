@@ -2581,3 +2581,52 @@ def test_cancel_retry_recover_and_subtitle_routes_delegate_to_manager(tmp_path: 
         ),
         ("delete", job_id),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/jobs", "/subtitle-jobs"])
+async def test_disconnected_create_keeps_source_and_dispatches_once(tmp_path, monkeypatch, route):
+    dispatched = []
+
+    class Manager:
+        def submit(self, job_id):
+            dispatched.append(job_id)
+
+        prepare_subtitle_import = submit
+
+    client, headers, repo, _ = make_client(tmp_path, job_manager=Manager())
+    payload = job_payload(tmp_path)
+    payload.pop("input_path")
+    if route == "/subtitle-jobs":
+        audio = tmp_path / "local.mp3"
+        audio.write_bytes(b"test stub")
+        payload = {k: payload[k] for k in ("display_name", "language", "output_dir")}
+        payload["audio_path"] = str(audio)
+    payload.update(input_text="must survive", client_request_id="cancel-after-commit")
+    committed, release = threading.Event(), threading.Event()
+    create = repo.create_job
+
+    def gated_create(*args, **kwargs):
+        result = create(*args, **kwargs)
+        committed.set()
+        release.wait(5)
+        return result
+
+    monkeypatch.setattr(repo, "create_job", gated_create)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app), base_url="http://test", headers=headers
+    ) as http:
+        request = asyncio.create_task(http.post(route, json=payload))
+        try:
+            assert await asyncio.to_thread(committed.wait, 3)
+            request.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        replay = await http.post(route, json=payload)
+    assert replay.status_code == 201
+    job = repo.get_job(replay.json()["id"])
+    assert job.input_path.read_text(encoding="utf-8") == "must survive"
+    assert dispatched == [job.id]

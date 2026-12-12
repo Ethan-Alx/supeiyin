@@ -127,9 +127,8 @@ test("job submission is visible immediately and duplicate clicks create one job"
 
   await page.goto("/");
   await expect(page.getByLabel("Azure 账号")).toHaveValue("account-local");
-  await page.getByText("直接粘贴文稿（可选）").click();
   await page
-    .getByPlaceholder("可直接粘贴完整原文。这里有内容时优先使用粘贴文稿，不读取上方文件。")
+    .getByLabel("文稿正文")
     .fill("这是一次可观察的提交测试。");
 
   const submit = page.getByRole("button", { name: "开始合成" });
@@ -319,9 +318,8 @@ test("a hung local create request is reconciled without a duplicate submission",
 
   await page.goto("/");
   await expect(page.getByLabel("Azure 账号")).toHaveValue("account-local");
-  await page.getByText("直接粘贴文稿（可选）").click();
   await page
-    .getByPlaceholder("可直接粘贴完整原文。这里有内容时优先使用粘贴文稿，不读取上方文件。")
+    .getByLabel("文稿正文")
     .fill("测试提交超时。");
   await page.getByRole("button", { name: "开始合成" }).click();
 

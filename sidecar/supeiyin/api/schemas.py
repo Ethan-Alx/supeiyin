@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import hashlib
 import json
 import re
@@ -11,6 +13,10 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from supeiyin.domain.models import Job, OutputFormat, TtsMode
+
+if TYPE_CHECKING:
+    from supeiyin.persistence.repository import Repository
+
 
 _AZURE_REGION_RE = re.compile(r"^[a-z0-9-]{2,40}$")
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")

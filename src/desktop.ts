@@ -105,9 +105,7 @@ export async function pickArtifactSavePath(currentPath?: string): Promise<string
   return await save({
     title: "将已完成产物另存为",
     defaultPath: currentPath || undefined,
-    filters: [
-      { name: "音频或字幕", extensions: ["mp3", "wav", "srt", "zip"] }
-    ]
+    filters: [{ name: "当前文件格式", extensions: [currentPath?.split(".").pop() || "srt"] }]
   });
 }
 

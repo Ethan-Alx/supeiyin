@@ -29,6 +29,7 @@ for (const viewport of [{width:1366,height:768},{width:1200,height:800},{width:1
     await page.goto("/");
     await page.getByRole("button",{name:"任务",exact:true}).click();
     await page.getByRole("cell",{name:"排队中断验证",exact:true}).click();
+    await page.getByText("高级诊断", { exact: true }).click();
     const detail=page.locator(".detail-panel");
     await expect(detail.getByText("可发布",{exact:true})).toHaveCount(0);
     await expect(detail.getByText("等待字幕资源",{exact:true})).toHaveCount(0);

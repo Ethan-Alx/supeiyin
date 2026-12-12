@@ -1,14 +1,15 @@
 export function shouldUseNamedPipeFallback(
   method: string,
   pathname: string,
-  timedOut: boolean,
+  _timedOut: boolean,
   body?: string,
 ): boolean {
   const normalizedMethod = method.toUpperCase();
   const safeRead = normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS"
     || (normalizedMethod === "POST" && pathname === "/subtitle-imports/preview");
-  const retryableMutation = pathname === "/diagnostics/cache-cleanup";
-  if (!timedOut || safeRead || retryableMutation) {
+  // A TypeError may also mean "committed, reply lost".
+  const cleanup = normalizedMethod === "POST" && pathname === "/diagnostics/cache-cleanup";
+  if (safeRead || cleanup || (normalizedMethod === "POST" && pathname === "/jobs/preflight")) {
     return true;
   }
   if (

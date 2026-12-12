@@ -75,3 +75,11 @@ test("named pipe fallback uses null body for 204/205/304 Response construction",
     assert.equal(res.status, status);
   }
 });
+
+test("ambiguous network errors never replay unkeyed mutations", () => {
+  for (const path of ["/accounts/a/preview", "/accounts/a/usage-adjustments",
+    "/accounts/a/quota-periods/reset", "/jobs", "/subtitle-jobs"]) {
+    assert.equal(shouldUseNamedPipeFallback("POST", path, false, "{}"), false);
+  }
+  assert.equal(shouldUseNamedPipeFallback("DELETE", "/jobs/a", false), false);
+});

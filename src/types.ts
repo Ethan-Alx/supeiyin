@@ -136,6 +136,9 @@ export interface QuotaPeriod {
 }
 
 export interface JobPage {
+  running_count?: number;
+  queued_count?: number;
+  all_count?: number;
   schema_version?: number;
   page: number;
   page_size: number;
@@ -229,6 +232,7 @@ export interface VoicePayload {
 }
 
 export interface TtsJob {
+  locked_artifact?: { kind: string; path: string } | null;
   schema_version?: number;
   job_kind?: "synthesis" | "subtitle_only";
   id: string;

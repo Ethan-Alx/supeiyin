@@ -4,9 +4,11 @@ This document describes the current repository, not the desired future architect
 
 ## Product
 
-The latest source snapshot and internal installer rebuild are archived on GitHub on 2026-11-30. This includes the post-September DOCX NULL image-relationship import fix. Current regression and artifact checks passed, but dependency audits did not; this is not stable qualification. See [current archive verification](docs/releases/3.1.6/rebuild-20261130/README.md). The September build and evidence below describe the prior installer.
+The [3.2.0 internal build](docs/releases/3.2.0/README.md) was verified on 2026-12-12. It is archived as an unsigned internal prerelease under v3.2.0-internal.20261212. The following paragraphs record previous builds.
 
-Current source and verified internal installer are 3.1.6 (subtitle pipeline 3.6.0, layout solver 3), build 3.1.6-d9cc9867df6e-20260917T073925272Z. Four supplied failures passed the frozen server, including manual low-coverage repair; normal ZIP, independent audio/manuscript and three concurrent interrupted-task recoveries also passed. Evidence and limits are under docs/releases/3.1.6. This is an unsigned internal build, not public stable qualification. The 3.1.5 record below is historical verification.
+The 2026-11-30 snapshot and internal installer rebuild were archived on GitHub. This includes the post-September DOCX NULL image-relationship import fix. Current regression and artifact checks passed, but dependency audits did not; this is not stable qualification. See [current archive verification](docs/releases/3.1.6/rebuild-20261130/README.md). The September build and evidence below describe the prior installer.
+
+The September source and verified internal installer were 3.1.6 (subtitle pipeline 3.6.0, layout solver 3), build 3.1.6-d9cc9867df6e-20260917T073925272Z. Four supplied failures passed the frozen server, including manual low-coverage repair; normal ZIP, independent audio/manuscript and three concurrent interrupted-task recoveries also passed. Evidence and limits are under docs/releases/3.1.6. This is an unsigned internal build, not public stable qualification. The 3.1.5 record below is historical verification.
 
 SuPeiYin is a Windows desktop application for long-form Azure text-to-speech synthesis and source-faithful subtitle generation. Version metadata is owned by `version.json`; package manifests and release artifacts must match it.
 

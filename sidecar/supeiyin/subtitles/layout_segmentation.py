@@ -12,6 +12,7 @@ from supeiyin.subtitles.layout_profiles import (
 from supeiyin.subtitles.models import SourceAtom, SubtitleCue, TimedAtom
 from supeiyin.subtitles.profiles import LanguageProfile
 from supeiyin.subtitles.text_atoms import (
+    CueProfile,
     _BAD_NEXT,
     _DEFAULT_PROFILE,
     _JAPANESE_FORBIDDEN_END,

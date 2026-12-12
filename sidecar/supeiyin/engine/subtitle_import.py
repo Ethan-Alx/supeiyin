@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import asyncio
 import hashlib
 import json
@@ -42,6 +44,10 @@ from supeiyin.subtitles.timing_store import TimingCandidateStore
 from supeiyin.text.ingest import SnapshotResult, read_document, snapshot_document
 from supeiyin.text.language_service import default_language_service
 from supeiyin.text.source_document import SourceDocument
+
+
+if TYPE_CHECKING:
+    from supeiyin.engine.subtitle_workflow import _PreparedSubtitleRebuild
 
 
 def _jm_module():

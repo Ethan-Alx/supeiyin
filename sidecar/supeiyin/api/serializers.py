@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import hashlib
 import os
 from collections.abc import Mapping
@@ -33,6 +35,10 @@ from supeiyin.engine.job_output import safe_output_name
 from supeiyin.media.atomic import atomic_replace, file_sha256
 from supeiyin.persistence.executor import shared_database_executor
 from supeiyin.persistence.repository import Repository
+
+
+if TYPE_CHECKING:
+    from supeiyin.api.schemas import CreateJobPayload
 
 
 def _capabilities_for_job(
@@ -214,6 +220,11 @@ def _serialize_job(
             if include_quality
             else _summarize_subtitle_quality(job.subtitle_quality)
         ),
+        "locked_artifact": next((
+            {"kind": item["artifact_kind"], "path": str(item["destination_path"])}
+            for item in reversed(repository.list_artifact_publications(job.id))
+            if item["state"] == "destination_locked"
+        ), None) if job.error_code == "ARTIFACT_DESTINATION_LOCKED" else None,
         "error_code": job.error_code,
         "error_message": job.error_message,
         "batch_synthesis_id": job.batch_synthesis_id,

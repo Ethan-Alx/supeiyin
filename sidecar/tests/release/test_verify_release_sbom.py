@@ -71,7 +71,7 @@ def test_signature_verifier_uses_inbox_windows_powershell_modules(
     monkeypatch,
 ) -> None:
     module = _load_module()
-    executable = tmp_path / "signed.exe"
+    executable = tmp_path / "速配音 signed.exe"
     executable.write_bytes(b"MZ")
     captured: dict[str, object] = {}
 
@@ -93,6 +93,8 @@ def test_signature_verifier_uses_inbox_windows_powershell_modules(
     assert result["status"] == "Valid"
     signature_environment = captured["env"]
     assert isinstance(signature_environment, dict)
+    assert signature_environment["SUPEIYIN_SIGNATURE_FILE"] == str(executable)
+    assert captured["encoding"] == "utf-8"
     assert str(signature_environment["PSModulePath"]).endswith(
         "WindowsPowerShell\\v1.0\\Modules"
     )

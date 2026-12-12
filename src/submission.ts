@@ -3,6 +3,7 @@ import type { JobRequestLookupResult, TtsJob } from "./types";
 export function isAmbiguousSubmissionError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return (
+    message.includes("操作结果未知") ||
     message.includes("本地服务请求超时") &&
     message.includes("任务可能已经被服务接收")
   );

@@ -84,8 +84,15 @@ async function fetchWithDeadline(
     controller.abort();
   }, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.body) return response;
+    // Keep cancellation live until the last byte, including error bodies.
+    const bytes = await response.arrayBuffer();
+    return new Response(bytes, {
+      status: response.status, statusText: response.statusText, headers: response.headers
+    });
   } catch (error) {
+    if (callerSignal?.aborted) throw error;
     const method = String(init.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(url);
     const safeRead = method === "GET" || method === "HEAD" || method === "OPTIONS";
@@ -96,16 +103,12 @@ async function fetchWithDeadline(
         parsedUrl.pathname === "/subtitle-imports/preview" ||
         parsedUrl.pathname.startsWith("/accounts") ||
         parsedUrl.pathname.startsWith("/diagnostics"));
-    // A browser/WebView can be blocked from loopback by a host firewall or
-    // security product while the Tauri process still has access to the
-    // authenticated sidecar pipe. Read requests may safely fall back even
-    // after a timeout; ordinary mutating requests only fall back on an
-    // immediate connection failure because a timed-out POST may already have
-    // been accepted. Cache cleanup and job creation are exceptions only when
-    // they carry a server-enforced client request key, so HTTP/pipe ambiguity
-    // resolves to the same durable local operation.
+    // HTTP and pipe share an idempotency key for replayable writes.
+    // A lost reply cannot distinguish a completed write from a failed connection.
     if (
       pipeEligible &&
+      (parsedUrl.pathname !== "/diagnostics/cache-cleanup" ||
+        Boolean(parsedUrl.searchParams.get("client_request_id")?.trim())) &&
       shouldUseNamedPipeFallback(
         method,
         parsedUrl.pathname,
@@ -140,6 +143,9 @@ async function fetchWithDeadline(
             "请先刷新任务列表对账，再决定是否重试。")
       );
     }
+    if (!safeRead && error instanceof TypeError) {
+      throw new Error("未收到本地服务的响应，操作结果未知。请先刷新核对，避免重复提交。");
+    }
     throw error;
   } finally {
     window.clearTimeout(timeout);
@@ -156,6 +162,9 @@ async function request<T>(
 ): Promise<T> {
   const { apiBaseUrl, sessionToken } = getRuntimeConfig();
   if (!apiBaseUrl || !sessionToken) {
+    if (import.meta.env.MODE !== "demo" || "__TAURI_INTERNALS__" in window) {
+      throw new Error("本地服务尚未连接，请等待启动或在诊断页重新连接。");
+    }
     const { mockRequest } = await import("./apiMock");
     return mockRequest<T>(path, init);
   }
@@ -194,6 +203,9 @@ async function request<T>(
 async function requestText(path: string, init?: RequestInit): Promise<string> {
   const { apiBaseUrl, sessionToken } = getRuntimeConfig();
   if (!apiBaseUrl || !sessionToken) {
+    if (import.meta.env.MODE !== "demo" || "__TAURI_INTERNALS__" in window) {
+      throw new Error("本地服务尚未连接，请等待启动或在诊断页重新连接。");
+    }
     return "job_id,job_name,mode,region,voice_name,event_count,text_characters,azure_billable_chars,submitted_billable_characters,provider_reported_chars,created_at\n";
   }
   const response = await fetchWithDeadline(`${apiBaseUrl}${path}`, {

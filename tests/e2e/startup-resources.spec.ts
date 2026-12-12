@@ -96,13 +96,13 @@ test("local accounts render before unrelated startup requests finish", async ({ 
   await expect(page.getByLabel("Azure 账号")).toHaveValue("account-local", {
     timeout: 500
   });
-  await expect(page.getByLabel("音色")).toHaveValue("en-US-CachedNeural", {
+  await expect(page.getByRole("combobox", { name: "音色", exact: true })).toHaveValue("en-US-CachedNeural", {
     timeout: 500
   });
-  await expect(page.getByText("本地账号和缓存已加载 · Azure 正在验证")).toBeVisible({
+  await expect(page.getByText("正在刷新音色目录")).toBeVisible({
     timeout: 500
   });
-  await expect(page.getByText("本地账号和缓存已加载 · Azure 已验证")).toBeVisible({
+  await expect(page.getByText("音色目录已刷新")).toBeVisible({
     timeout: 2_500
   });
   expect(supportDiagnosticRequests).toBe(0);
@@ -176,10 +176,10 @@ test("a slow region cannot overwrite the newly selected account voices", async (
   await page.goto("/");
   await expect(page.getByLabel("Azure 账号")).toHaveValue("account-slow");
   await page.getByLabel("Azure 账号").selectOption("account-fast");
-  await expect(page.getByLabel("音色")).toHaveValue("en-US-FastLiveNeural", {
+  await expect(page.getByRole("combobox", { name: "音色", exact: true })).toHaveValue("en-US-FastLiveNeural", {
     timeout: 500
   });
   await page.waitForTimeout(1_600);
-  await expect(page.getByLabel("音色")).toHaveValue("en-US-FastLiveNeural");
-  await expect(page.getByText("本地账号和缓存已加载 · Azure 已验证")).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "音色", exact: true })).toHaveValue("en-US-FastLiveNeural");
+  await expect(page.getByText("音色目录已刷新")).toBeVisible();
 });

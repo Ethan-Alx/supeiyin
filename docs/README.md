@@ -2,7 +2,9 @@
 
 Start here. Historical plans and superseded audits are intentionally excluded from default search.
 
-- [Current-state handoff](handoff/current-state.md)
+- [3.2.0 静谧工作台](releases/3.2.0/README.md)
+- [3.1.7 内部版升级与验证记录](releases/3.1.7/README.md)
+- [Historical handoff from September 2026](handoff/current-state.md)
 - [User guide](product/user-guide.md)
 - [Known limits](product/known-limits.md)
 - [Feature matrix](product/feature-matrix.md)

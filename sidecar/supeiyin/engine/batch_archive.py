@@ -9,7 +9,12 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from supeiyin.domain.models import ChunkStatus, Job
-from supeiyin.engine.errors import BatchSynthesisError
+from supeiyin.engine.errors import (
+    AuthenticationError,
+    BatchJobExpiredError,
+    BatchSynthesisError,
+    BatchVoiceUnsupportedError,
+)
 from supeiyin.engine.job_output import output_extension, safe_output_name
 from supeiyin.media.atomic import atomic_replace
 from supeiyin.text.ssml import build_ssml

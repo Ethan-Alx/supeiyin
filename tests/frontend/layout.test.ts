@@ -45,10 +45,9 @@ test("app delegates chrome and page composition to feature-owned components", ()
   assert.doesNotMatch(app, /<aside className="sidebar">/);
   assert.doesNotMatch(app, /className=\{`workbench-main-split/);
   assert.match(appShell, /aria-label="主导航"/);
-  assert.match(
-    workbenchPage,
-    /storageKey="supeiyin\.workbench\.mainSplit\.v1"/,
-  );
+  assert.match(workbenchPage, /<ManuscriptEditor/);
+  assert.match(workbenchPage, /<StudioQueue/);
+  assert.match(workbenchPage, /<JobForm/);
   assert.match(tasksPage, /storageKey="supeiyin\.tasks\.detailSplit\.v1"/);
 });
 
@@ -78,68 +77,14 @@ test("task page layout keeps useful columns dense and detail panel non-scrolling
   assert.match(css, /\.detail-title-actions\s*{[^}]*flex-wrap:\s*wrap;/s);
 });
 
-test("workbench layout prioritizes the core task form over secondary preflight cards", () => {
-  assert.match(
-    css,
-    /\.workbench-content\s*{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*overflow-y:\s*auto;/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.task-panel\s*{[^}]*display:\s*block;[^}]*max-height:\s*min\(620px,\s*calc\(100vh - 170px\)\);[^}]*overflow:\s*auto;/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.form-grid\s*{[^}]*overflow:\s*visible;/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.action-row\s*{[^}]*position:\s*sticky;[^}]*bottom:\s*-12px;/s,
-  );
-  assert.doesNotMatch(
-    css,
-    /\.workbench-content\s+\.task-panel\s*{[^}]*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto auto;/s,
-  );
-  assert.match(
-    css,
-    /\.preflight-grid\s*{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(140px,\s*1fr\)\);/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.content-grid\s*{[^}]*grid-template-areas:\s*"main"\s*"tasks";/s,
-  );
-  assert.match(
-    workbenchPage,
-    /<SplitPane[\s\S]*className=\{`workbench-main-split/,
-  );
-  assert.match(
-    workbenchPage,
-    /storageKey="supeiyin\.workbench\.mainSplit\.v1"/,
-  );
-  assert.match(css, /\.workbench-main-split\s*{[^}]*grid-area:\s*main;/s);
-  assert.match(
-    css,
-    /@media\s*\(max-width:\s*1400px\)\s*{[\s\S]*?\.workbench-content\s+\.content-grid\s*{[^}]*grid-template-areas:\s*"main"\s*"tasks";/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.tasks-panel\s*{[^}]*grid-area:\s*tasks;/s,
-  );
-  assert.match(
-    css,
-    /@media\s*\(max-width:\s*1400px\)\s*{[\s\S]*?\.workbench-content\s+\.form-grid\s*{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/s,
-  );
-  assert.match(
-    css,
-    /\.workbench-content\s+\.tasks-panel\s*{[\s\S]*?flex-basis:\s*190px;[\s\S]*?min-height:\s*180px;/s,
-  );
-  assert.match(
-    workbenchPage,
-    /defaultPrimaryPercent=\{74\}/,
-  );
-  assert.match(
-    css,
-    /@media\s*\(max-width:\s*1400px\)\s*{[\s\S]*?\.workbench-content\s+\.preflight-summary\s*{[^}]*display:\s*none;/s,
-  );
+test("studio keeps editor, queue, voice controls and submit button independently reachable", () => {
+  assert.match(css, /\.studio\s*{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\) clamp\(300px,/s);
+  assert.match(css, /\.studio-desk\s*{[^}]*flex-direction:\s*column;/s);
+  assert.match(css, /\.studio-copy\s*{[^}]*flex:\s*1;/s);
+  assert.match(css, /\.studio-scroll\s*{[^}]*overflow-y:\s*auto;/s);
+  assert.match(css, /\.studio-queue\.is-closed/);
+  assert.match(workbenchPage, /<StudioDialog title="提交预检"[\s\S]*<PreflightSummary/);
+  assert.match(workbenchPage, /className="studio-scroll">[\s\S]*<\/div>\s*<button className="primary-button studio-submit"/);
 });
 
 test("task detail keeps copy diagnostics in a sticky toolbar", () => {

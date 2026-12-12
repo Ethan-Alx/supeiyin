@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { TaskSearch } from "../../taskSearch";
 import { FolderOpen, MoreHorizontal, Pause, Play, RefreshCw, Search, Subtitles, Trash2, Wrench, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -27,6 +29,7 @@ import {
 
 export function TaskList({
   compact = false,
+  subtitleMode = false,
   jobs,
   queuedCount,
   runningCount,
@@ -40,6 +43,7 @@ export function TaskList({
   onReveal
 }: {
   compact?: boolean;
+  subtitleMode?: boolean;
   jobs: TtsJob[];
   queuedCount: number;
   runningCount: number;
@@ -52,6 +56,7 @@ export function TaskList({
   onDeleteJob: (jobId: string) => Promise<void>;
   onReveal: (path?: string | null) => Promise<void>;
 }) {
+  const changeFilter = useContext(TaskSearch);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>("all");
   const pageSize = compact ? 8 : 50;
@@ -90,22 +95,29 @@ export function TaskList({
           <Search size={16} aria-hidden />
           <input
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              changeFilter({ query: event.target.value.trim(), status: statusFilter });
+            }}
             placeholder="搜索任务名、音色、状态"
           />
         </label>
         <select
           aria-label="任务状态过滤"
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value as TaskStatusFilter)}
+          onChange={(event) => {
+            const status = event.target.value as TaskStatusFilter;
+            setStatusFilter(status);
+            changeFilter({ query: query.trim(), status });
+          }}
         >
-          <option value="all">活动 + 最近 50</option>
+          <option value="all">全部任务</option>
           <option value="active">仅运行/排队</option>
           <option value="completed">仅已完成</option>
           <option value="failed">仅失败/可补跑</option>
           <option value="needs_repair">仅字幕待修复</option>
         </select>
-        <span>{`显示 ${visibleJobs.length}/${filteredJobs.length}`}</span>
+        <span>{`显示 ${visibleJobs.length}/${serverTotal ?? filteredJobs.length}`}</span>
       </div>
       <div className="table-wrap">
         <table>
@@ -141,7 +153,7 @@ export function TaskList({
                   onClick={() => onSelect(job.id)}
                 >
                   <td className="col-name">{job.display_name}</td>
-                  <td className="col-mode">{subtitleOnly ? "仅匹配字幕" : modeLabel(job.mode)}</td>
+                  <td className="col-mode" title={subtitleOnly ? "仅匹配字幕" : modeLabel(job.mode)}>{subtitleOnly ? "字幕" : job.mode === "rest" ? "REST" : "Batch"}</td>
                   <td className="col-voice">
                     <span>{job.language}</span>
                     <span className="subtle-block">{job.voice.short_name}</span>
@@ -261,7 +273,9 @@ export function TaskList({
             {visibleJobs.length === 0 && (
               <tr>
                 <td colSpan={6}>
-                  {jobs.length === 0 ? "暂无任务。添加账号并选择稿件后即可开始。" : "没有符合当前过滤条件的任务。"}
+                  {query || statusFilter !== "all" ? "没有符合当前过滤条件的任务。" :
+                    subtitleMode ? "选择音频和原稿，或导入字幕 ZIP 即可开始。" :
+                    "暂无任务。添加账号并选择稿件后即可开始。"}
                 </td>
               </tr>
             )}
@@ -457,15 +471,62 @@ export function JobDetail({
           </button>
         </div>
       </div>
+      <div className="job-summary">
+        <div className="job-meter">
+          <span>音频 · {job.merged_path ? "已就绪" : jobStatusLabel(job)}</span>
+          <strong>{job.merged_path ? 100 : progressOf(job)}%</strong>
+        </div>
+        <progress aria-label="音频进度" value={job.merged_path ? 100 : progressOf(job)} max={100} />
+        <div className="job-meter">
+          <span>字幕</span>
+          <strong>{job.subtitle_status === "pending" ? "等待生成" :
+            job.subtitle_status ? subtitleStatusLabels[job.subtitle_status] : "未请求"}</strong>
+        </div>
+      </div>
+      <dl className="detail-list job-overview">
+        <dt>语言</dt><dd>{job.language}</dd>
+        {!isSubtitleOnlyJob(job) && <><dt>音色</dt><dd>{job.voice.short_name}</dd></>}
+        <dt>输入字符</dt><dd>{job.input_characters?.toLocaleString() ?? "—"}</dd>
+        {job.total_chunks > 0 && <><dt>片段</dt>
+          <dd>{job.completed_chunks}/{job.total_chunks} 完成，失败 {job.failed_chunks}</dd></>}
+        <dt>输出目录</dt><dd>{job.output_dir}</dd>
+      </dl>
+      {(job.error_message || job.error_code) &&
+        <p className="job-warning">{job.error_message || job.error_code}</p>}
+      <div className="detail-actions">
+        {canRecover(job) && (
+          <button className="secondary-button" onClick={() => void onJobAction(job.id, "recover")} type="button">
+            补跑失败分段
+          </button>
+        )}
+        {canRebuildSubtitles(job) && (
+          <>
+            <button className="secondary-button" onClick={() => void onJobAction(job.id, "subtitles")} type="button">
+              修复字幕
+            </button>
+
+          </>
+        )}
+        <button className="secondary-button" disabled={!job.merged_path} onClick={() => void onOpenPath(job.merged_path, "音频")} type="button">
+          打开音频
+        </button>
+        <button className="secondary-button" disabled={!job.srt_path} onClick={() => void onOpenPath(job.srt_path, "字幕")} type="button">
+          打开字幕
+        </button>
+        <button className="secondary-button" onClick={() => void onReveal(job.merged_path ?? job.srt_path ?? job.output_dir)} type="button">
+          打开所在目录
+        </button>
+        {canDelete(job) && (
+          <button className="secondary-button danger-button" onClick={() => void onDeleteJob(job.id)} type="button">
+            删除任务记录
+          </button>
+        )}
+      </div>
+      <details className="job-technical">
+        <summary>高级诊断</summary>
       <dl className="detail-list">
         <dt>任务 ID</dt>
         <dd className="mono">{job.id}</dd>
-        <dt>输入字符</dt>
-        <dd>{job.input_characters ?? "-"}</dd>
-        <dt>片段</dt>
-        <dd>
-          {job.completed_chunks}/{job.total_chunks} 完成，失败 {job.failed_chunks}
-        </dd>
         <dt>用户意图</dt>
         <dd>
           {job.desired_state ?? "-"}
@@ -709,38 +770,8 @@ export function JobDetail({
             "-"
           )}
         </dd>
-        <dt>错误</dt>
-        <dd>{job.error_message || job.error_code || "-"}</dd>
       </dl>
-      <div className="detail-actions">
-        {canRecover(job) && (
-          <button className="secondary-button" onClick={() => void onJobAction(job.id, "recover")} type="button">
-            补跑失败分段
-          </button>
-        )}
-        {canRebuildSubtitles(job) && (
-          <>
-            <button className="secondary-button" onClick={() => void onJobAction(job.id, "subtitles")} type="button">
-              修复字幕
-            </button>
-
-          </>
-        )}
-        <button className="secondary-button" onClick={() => void onOpenPath(job.merged_path, "音频")} type="button">
-          打开音频
-        </button>
-        <button className="secondary-button" onClick={() => void onOpenPath(job.srt_path, "字幕")} type="button">
-          打开字幕
-        </button>
-        <button className="secondary-button" onClick={() => void onReveal(job.merged_path ?? job.srt_path ?? job.output_dir)} type="button">
-          打开所在目录
-        </button>
-        {canDelete(job) && (
-          <button className="secondary-button danger-button" onClick={() => void onDeleteJob(job.id)} type="button">
-            删除任务记录
-          </button>
-        )}
-      </div>
+      </details>
     </aside>
   );
 }

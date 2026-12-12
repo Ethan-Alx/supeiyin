@@ -1,3 +1,4 @@
+import { statusText } from "../../jobs.ts";
 import type { SubtitleRecoveryPlan, TtsJob, TtsMode } from "../../types";
 
 export type JobAction =
@@ -38,26 +39,6 @@ export function subtitleRecoveryNextStep(
   };
 }
 
-const statusLabels: Record<TtsJob["status"], string> = {
-  queued: "排队中",
-  preparing: "准备中",
-  running: "合成中",
-  downloading: "下载中",
-  validating: "校验中",
-  merging: "合并中",
-  subtitling: "字幕中",
-  packaging: "打包中",
-  pausing: "暂停中",
-  paused: "已暂停",
-  cancelling: "取消中",
-  cancelled: "已取消",
-  retry_wait: "等待重试",
-  recoverable_failed: "缺失分段，可补跑",
-  failed: "失败",
-  interrupted: "已中断",
-  completed: "已完成"
-};
-
 export const subtitleStatusLabels: Record<NonNullable<TtsJob["subtitle_status"]>, string> = {
   pending: "未生成",
   generating: "生成中",
@@ -91,9 +72,11 @@ export function jobStatusLabel(job: TtsJob): string {
     return "音频完成，字幕待修复";
   }
   if (job.status === "completed") {
+    if (job.subtitle_status === "pending") return "音频完成，字幕排队中";
+    if (job.subtitle_status === "generating") return "音频完成，字幕生成中";
     return "音频完成";
   }
-  return statusLabels[job.status];
+  return statusText[job.status];
 }
 
 export function progressOf(job: TtsJob): number {

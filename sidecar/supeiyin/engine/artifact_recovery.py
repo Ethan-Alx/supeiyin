@@ -14,7 +14,7 @@ from supeiyin.domain.models import (
 from supeiyin.engine.job_output import output_extension, safe_output_name
 from supeiyin.engine.scheduler import JobControl
 from supeiyin.media.audio import AudioValidationError, validate_audio
-from supeiyin.media.publisher import ArtifactPublisher
+from supeiyin.media.publisher import ArtifactPublisher, same_file
 
 
 def _jm_module():
@@ -73,6 +73,10 @@ class ArtifactRecoveryMixin:
         )
         if locked is None:
             raise InvalidTransition("job has no locked verified artifact to save")
+        other = job.merged_path if locked["artifact_kind"] == "subtitle" else job.srt_path
+        for source in (job.input_path, job.input_snapshot_path, job.subtitle_source_path, other):
+            if source and same_file(Path(destination_path), source):
+                raise InvalidTransition("不能覆盖输入文件或其他成品，请使用新文件名")
         ArtifactPublisher(self.repository).recover_to(
             str(locked["id"]),
             Path(destination_path),

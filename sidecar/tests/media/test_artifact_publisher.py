@@ -306,3 +306,40 @@ def test_locked_publication_can_be_saved_to_a_different_directory(tmp_path: Path
     current = repository.get_artifact_publication(str(publication["id"]))
     assert current["state"] == "completed"
     assert current["destination_path"] == str(saved)
+
+
+def test_locked_subtitle_cannot_replace_audio(tmp_path):
+    from supeiyin.domain.models import InvalidTransition
+
+    repo = Repository(tmp_path / "jobs.db")
+    job = _stored_job(repo, tmp_path)
+    audio = tmp_path / "track.wav"
+    audio.write_bytes(b"completed audio")
+    source = tmp_path / "locked.srt"
+    source.write_bytes(b"verified subtitle")
+    for kind, path, target, state in [
+        ("audio", audio, audio, "completed"),
+        ("subtitle", source, audio.with_suffix(".srt"), "destination_locked"),
+    ]:
+        repo.create_artifact_publication(
+            publication_id=kind, job_id=job.id, artifact_kind=kind,
+            prepared_path=path, destination_path=target, state=state,
+            byte_size=path.stat().st_size, sha256=ArtifactPublisher.sha256(path),
+        )
+    publisher = ArtifactPublisher(repo)
+    alias = tmp_path / "alias.srt"
+    targets = [audio, source]
+    try:
+        alias.hardlink_to(audio)
+    except PermissionError:
+        pass  # Restricted Windows test environments may disallow hard links.
+    else:
+        targets.append(alias)
+    for path in targets:
+        with pytest.raises(InvalidTransition):
+            publisher.recover_to("subtitle", path)
+        assert audio.read_bytes() == b"completed audio"
+        assert source.read_bytes() == b"verified subtitle"
+        assert repo.get_artifact_publication("subtitle")["state"] == "destination_locked"
+    saved = publisher.recover_to("subtitle", tmp_path / "alternate.srt")
+    assert saved.read_bytes() == b"verified subtitle"

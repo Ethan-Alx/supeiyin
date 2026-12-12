@@ -34,6 +34,7 @@ for (const viewport of [
 
 test("native ZIP drop switches mode and preflights automatically", async ({page}) => {
   await page.addInitScript(() => {
+    window.__SUPEIYIN_RUNTIME__ = { apiBaseUrl: "http://native-drop.test", sessionToken: "test" };
     const callbacks = new Map<number, (event: unknown) => void>();
     const listeners = new Map<number, {event:string;handler:number}>();
     let sequence = 0;
@@ -57,6 +58,16 @@ test("native ZIP drop switches mode and preflights automatically", async ({page}
         callbacks.get(listener.handler)?.({event:listener.event,id,payload:{paths:["C:\\example\\results.zip"],position:{x:400,y:280}}});
       }
     };
+  });
+  await page.route("http://native-drop.test/**", async route => {
+    const url = new URL(route.request().url());
+    const json = url.pathname === "/subtitle-imports/preview" ? {
+      schema_version: 1, entries: [{ entry_id: "0", audio_name: "voice.mp3",
+        source_origin: "summary_ssml", source_preview: "测试", source_characters: 2,
+        word_count: 2, usable_word_count: 2, sentence_count: 1, duration_ms: 6000, timing_level: "word", can_relayout: true,
+        issues: [], fingerprint: "0".repeat(64) }]
+    } : url.pathname === "/jobs-page" ? { items: [], page: 1, page_size: 80, total: 0 } : [];
+    await route.fulfill({ json });
   });
   await page.goto("/");
   await page.getByRole("button",{name:"字幕",exact:true}).click();

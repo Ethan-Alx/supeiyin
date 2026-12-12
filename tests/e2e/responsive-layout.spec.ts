@@ -43,10 +43,11 @@ for (const viewport of VIEWPORTS) {
     await expect(page.getByRole("heading", { name: "新建任务" })).toBeVisible();
 
     const controls = [
-      page.getByPlaceholder("选择 .txt / .docx / .ssml / .md"),
+      page.getByLabel("文稿正文"),
+      page.getByRole("button", { name: "导入文稿" }),
       page.getByLabel("Azure 账号"),
       page.getByLabel("语言"),
-      page.getByLabel("音色"),
+      page.getByRole("combobox", { name: "音色", exact: true }),
       page.getByLabel("输出文件夹"),
       page.getByRole("button", { name: "开始合成" })
     ];

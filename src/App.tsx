@@ -1,3 +1,4 @@
+import { TaskSearch } from "./taskSearch";
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
 
 import versionManifest from "../version.json";
@@ -27,7 +28,7 @@ import {
 } from "./features/subtitles/SubtitleOnlyPage";
 import { TasksPage } from "./features/tasks/TasksPage";
 import { VoicesPage } from "./features/voices/VoicesPage";
-import type { WorkbenchFormState } from "./features/workbench/WorkbenchForm";
+import { preserveEditor, type WorkbenchFormState } from "./features/workbench/WorkbenchForm";
 import { WorkbenchPage } from "./features/workbench/WorkbenchPage";
 import {
   initialWorkbenchForm,
@@ -70,7 +71,6 @@ export function App() {
   const [taskDetailOpen, setTaskDetailOpen] = useState(
     () => readUserPreferences().taskDetailOpenByDefault,
   );
-  const [parameterDrawerOpen, setParameterDrawerOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [appVersion, setAppVersion] = useState(versionManifest.version);
   const [toast, setToast] = useState("就绪");
@@ -169,37 +169,31 @@ export function App() {
     repairAlignmentRuntime: (preferCuda) => repairRuntimeRef.current(preferCuda),
   });
 
+  const refreshEpoch = useRef(0);
   async function refreshAll() {
+    const epoch = ++refreshEpoch.current;
     setLoading(true);
-    const accountsRequest = api.accounts();
-    const jobsRequest = api.jobsPage({ page: 1, pageSize: 80 });
     try {
-      const nextAccounts = await accountsRequest;
-      accountsState.setAccounts(nextAccounts);
-      accountsState.setResourceLoadState("local_loaded");
-      setForm((current) => ({
-        ...current,
-        accountId: current.accountId || nextAccounts[0]?.id || "",
-      }));
-      const jobsPageResult = await jobsRequest;
-      jobsState.setJobsTotal(jobsPageResult.total);
-      jobsState.setJobsPage(jobsPageResult.page);
-      const sortedJobs = jobsState.applyJobs(jobsPageResult.items, false);
-      const detailJobId = jobsState.selectedJobId || sortedJobs[0]?.id || "";
-      jobsState.setSelectedJobId((current) => current || sortedJobs[0]?.id || "");
-      if (detailJobId) {
-        void api
-          .job(detailJobId)
-          .then(jobsState.applyJobDetail)
-          .catch(() => undefined);
-      }
-      setToast("资源状态已刷新");
+      await Promise.all([
+        api.accounts().then(nextAccounts => {
+          if (epoch !== refreshEpoch.current) return;
+          accountsState.setAccounts(nextAccounts);
+          accountsState.setResourceLoadState("local_loaded");
+          setForm(current => ({
+            ...current,
+            accountId: nextAccounts.some(account => account.id === current.accountId)
+              ? current.accountId : nextAccounts[0]?.id || "",
+          }));
+        }),
+        jobsState.refreshJobs(false, false, true),
+      ]);
+      if (epoch === refreshEpoch.current) setToast("资源状态已刷新");
     } catch (error) {
-      setToast(
+      if (epoch === refreshEpoch.current) setToast(
         `刷新失败：${error instanceof Error ? error.message : String(error)}`,
       );
     } finally {
-      setLoading(false);
+      if (epoch === refreshEpoch.current) setLoading(false);
     }
   }
 
@@ -293,7 +287,10 @@ export function App() {
           return;
         }
         if (page === "synthesis") {
-          setForm((current) => applySynthesisDrop(current, decision.assignments));
+          setForm((current) => ({
+            ...applySynthesisDrop(current, decision.assignments),
+            editorDraft: preserveEditor(current),
+          }));
           setToast("已从拖放载入原稿；账号、音色和参数保持不变");
           return;
         }
@@ -475,6 +472,7 @@ export function App() {
     if (!selected) return;
     setForm((current) => ({
       ...current,
+      editorDraft: preserveEditor(current),
       inputPath: selected,
       inputText: "",
       displayName: taskNameForSelectedFile(selected),
@@ -532,11 +530,13 @@ export function App() {
   }
 
   return (
+    <TaskSearch.Provider value={jobsState.changeFilter}>
     <AppShell
       activeNav={activeNav}
+      manuscriptName={form.displayName}
       accountHealth={accountsState.azureHealth}
       appVersion={appVersion}
-      jobCount={jobsState.jobs.length}
+      jobCount={jobsState.allCount}
       loading={loading}
       onHelp={showHelpSummary}
       onNavChange={setActiveNav}
@@ -557,28 +557,28 @@ export function App() {
           jobs={jobsState.jobs}
           jobsTotal={jobsState.jobsTotal}
           languageOptions={languageOptions}
-          parameterDrawerOpen={parameterDrawerOpen}
           preflight={preflight}
           queuedCount={jobsState.queuedCount}
           runningCount={jobsState.runningCount}
           selectedAccount={accountsState.selectedAccount}
-          selectedJobId={jobsState.selectedJobId}
           selectedVoice={accountsState.selectedVoice}
           voices={accountsState.voices}
           resourceStatus={resourceLoadStatusLabel(accountsState.resourceLoadState)}
           submitting={jobsState.submittingJob}
           onChooseInput={chooseInputFile}
           onChooseOutput={chooseOutputDirectory}
-          onCloseParameters={() => setParameterDrawerOpen(false)}
-          onDeleteJob={jobsState.deleteJob}
           onFormChange={setForm}
-          onOpenParameters={() => setParameterDrawerOpen(true)}
           onOpenVoices={() => setActiveNav("voices")}
-          onPreviewVoice={accountsState.previewVoice}
+          onPreviewVoice={(text) => accountsState.previewVoice(undefined, text)}
           onRefreshAll={refreshAll}
-          onRefreshJobs={() => jobsState.refreshJobs()}
           onReveal={revealOutputPath}
-          onSelectJob={jobsState.setSelectedJobId}
+          onShowTasks={(id) => {
+            if (id) {
+              jobsState.setSelectedJobId(id);
+              setTaskDetailOpen(true);
+            }
+            setActiveNav("tasks");
+          }}
           onSubmit={jobsState.submitJob}
           onUpdateJob={jobsState.updateJob}
         />
@@ -738,5 +738,6 @@ export function App() {
         />
       )}
     </AppShell>
+    </TaskSearch.Provider>
   );
 }

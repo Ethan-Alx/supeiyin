@@ -91,10 +91,8 @@ def _runtime_install_lock(
     try:
         check_operation()
         handle = lock_path.open("a+b")
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
+        # Windows locks may extend beyond EOF. Competing initializers must
+        # never write byte zero before winning the byte-range lock.
         while True:
             check_operation()
             try:
@@ -113,6 +111,10 @@ def _runtime_install_lock(
                 if time.monotonic() >= deadline:
                     raise TimeoutError("等待另一个字幕运行环境安装进程超时") from None
                 time.sleep(0.2)
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
         yield
     finally:
         if acquired_os_lock and handle is not None:

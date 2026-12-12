@@ -41,6 +41,7 @@ for (const viewport of [
     await page.goto("/");
     await page.getByRole("button", { name: "任务", exact: true }).click();
     await page.getByRole("cell", { name: "字幕阶段事实", exact: true }).click();
+    await page.getByText("高级诊断", { exact: true }).click();
     const divider = page.getByRole("separator", { name: "调整任务列表和任务详情宽度" });
     await expect(divider).toHaveAttribute("aria-valuenow", "60");
     await divider.focus();

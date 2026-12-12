@@ -1060,3 +1060,20 @@ def test_job_account_snapshot_survives_account_edit_and_delete(tmp_path: Path) -
 
     preserved = repository.get_account_snapshot_for_job(job.id)
     assert preserved == snapshot
+
+
+def test_active_page_includes_pending_subtitles_and_chinese_search(tmp_path):
+    repo = Repository(tmp_path / "jobs.db")
+    old = make_running_job()
+    old.status = JobStatus.COMPLETED
+    old.subtitle_status = SubtitleStatus.PENDING
+    repo.create_job(old)
+    active = make_running_job()
+    active.status = JobStatus.RUNNING
+    repo.create_job(active)
+    page = repo.list_jobs_page(query="合成中")
+    assert [j.id for j in page["items"]] == [active.id]
+    assert page["queued_count"] == page["running_count"] == 1
+    assert repo.list_jobs_page(status_filter="active")["total"] == 2
+    assert repo.list_jobs_page(status_filter="completed")["total"] == 0
+    assert repo.list_jobs_page(query="字幕排队")["items"][0].id == old.id

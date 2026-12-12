@@ -1,6 +1,8 @@
 # SuPeiYin
 
-Latest archived source: **3.1.6**. See [the 2026-11-30 internal rebuild and validation limits](docs/releases/3.1.6/rebuild-20261130/README.md) and [release downloads](https://github.com/Ethan-Alx/supeiyin/releases).
+**3.2.0 · 静谧工作台**  ·  [Windows x64 internal prerelease](https://github.com/Ethan-Alx/supeiyin/releases/tag/v3.2.0-internal.20261212)  ·  [Release notes](docs/releases/3.2.0/README.md)
+
+Previous archive **3.1.6**. See [the 2026-11-30 internal rebuild and validation limits](docs/releases/3.1.6/rebuild-20261130/README.md) and [release downloads](https://github.com/Ethan-Alx/supeiyin/releases).
 
 SuPeiYin is a Windows desktop application for long-form Azure text-to-speech synthesis and source-faithful subtitle generation.
 

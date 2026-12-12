@@ -1,0 +1,119 @@
+:root {
+  --accent: #3769d8;
+  --tint: #e6eeff;
+  --ink: #1d2636;
+  --muted: #627087;
+  --line: #e5e9f0;
+  --paper: #f5f7fb;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color: var(--ink);
+  accent-color: var(--accent);
+}
+.app-shell {
+  --rail: 172px;
+  display: grid;
+  grid-template: "header header" 56px "rail main" minmax(0,1fr) / var(--rail) minmax(0,1fr);
+  min-width: 840px;
+  height: 100vh;
+  background: var(--paper);
+  overflow: hidden;
+}
+.topbar, .brand, .studio-path, .account-pill, .connection-pill, .topbar-actions,
+.nav-item, .collapse-button { display: flex; align-items: center; }
+.topbar {
+  grid-area: header;
+  background: white;
+  border-bottom: 1px solid var(--line);
+  gap: 18px;
+  padding: 0 18px;
+  font-size: 13px;
+}
+.demo-mode .topbar::after {
+  content: "演示";
+  order: -1;
+  color: #914b12;
+  background: #fff0cc;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+.brand { gap: 10px; min-width: calc(var(--rail) - 34px); }
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: white;
+}
+.brand-title { font-size: 19px; font-weight: 700; }
+.studio-path { flex: 1; min-width: 0; gap: 12px; color: var(--muted); white-space: nowrap; }
+.studio-path span { color: #b0bac8; }
+.studio-path strong, .account-pill strong, .statusbar span:first-child {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
+}
+.connection-pill, .account-pill { gap: 8px; color: #374257; }
+.connection-pill .status-dot { width: 7px; height: 7px; background: #2eac82; box-shadow: none; }
+.account-pill {
+  background: transparent;
+  max-width: 210px;
+  padding: 2px 16px;
+  border-inline: 1px solid var(--line);
+}
+.account-pill:hover { color: var(--accent); }
+.topbar-actions .icon-button { width: 32px; height: 32px; }
+.topbar-actions svg, .nav-item svg { width: 18px; height: 18px; }
+.sidebar {
+  grid-area: rail;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  border-right: 1px solid var(--line);
+  padding: 26px 12px 13px;
+  gap: 14px;
+  overflow-y: auto;
+}
+.nav-list { display: flex; flex-direction: column; flex: 1; gap: 5px; }
+.nav-heading { font-size: 12px; letter-spacing: 1px; color: var(--muted); padding: 5px 14px 9px; }
+.nav-item, .collapse-button {
+  gap: 14px; height: 42px; padding-inline: 15px; border-radius: 7px;
+  background: transparent; color: #3b465a; font-size: 14px; width: 100%;
+}
+.nav-item[data-section="accounts"] { margin-top: auto; }
+.nav-item:hover, .collapse-button:hover { background: #eaeef6; }
+.nav-item.is-active { color: #285bc2; font-weight: 650; background: var(--tint); }
+.sidebar-footer { border-top: 1px solid var(--line); padding-top: 9px; color: var(--muted); font-size: 12px; }
+.sidebar-footer > span { display: block; padding: 8px 15px; }
+.sidebar-collapsed { --rail: 66px; }
+.sidebar-collapsed :is(.nav-heading,.nav-item span,.collapse-button span,.sidebar-footer > span) { display: none; }
+.sidebar-collapsed :is(.nav-item,.collapse-button) { padding: 0; justify-content: center; }
+.main {
+  grid-area: main;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 30px;
+  min-width: 0;
+  min-height: 0;
+}
+.content { min-width: 0; min-height: 0; }
+.page-content {
+  display: grid;
+  overflow: auto;
+  padding: 12px;
+  gap: 12px;
+  background: #f7f9fc;
+}
+.page-content .workspace-panel { border: 1px solid var(--line); box-shadow: 0 2px 5px #13204004; border-radius: 10px; }
+.page-content .panel-title-row :is(h1,h2) { font-size: 18px; }
+.page-content :is(.primary-button,.secondary-button,.ghost-button) { font-size: 14px; font-weight: 600; }
+.page-content .primary-button { box-shadow: none; }
+.page-content .field :is(select,input) { font-size: 14px; }
+.statusbar { color: var(--muted); font-size: 12px; white-space: nowrap; min-width: 0; border-color: var(--line); }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:disabled { opacity: .62; cursor: not-allowed; }
+@media (max-width: 1250px) {
+  .app-shell { --rail: 66px; }
+  .sidebar :is(.nav-heading,.nav-item span,.sidebar-footer) { display: none; }
+  .sidebar .nav-item { justify-content: center; padding: 0; }
+  .nav-item[data-section="accounts"] { margin-top: 22px; }
+}

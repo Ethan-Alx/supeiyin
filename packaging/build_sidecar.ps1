@@ -86,7 +86,19 @@ $channel = if ($env:SUPEIYIN_BUILD_CHANNEL) { $env:SUPEIYIN_BUILD_CHANNEL } else
 } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $BuildIdentityPath -Encoding UTF8
 Write-Host "BUILD_IDENTITY $BuildIdentityPath"
 
-Remove-Item -LiteralPath $OutputRoot -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $OutputRoot) {
+    $ExpectedOutput = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "sidecar"))
+    $Existing = Get-Item -LiteralPath $OutputRoot -Force
+    if ($Existing.FullName -ne $ExpectedOutput -or ($Existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected sidecar output directory."
+    }
+    foreach ($File in @("supeiyin-sidecar.exe", "supeiyin-sidecar.sha256.json")) {
+        $Prior = Join-Path $OutputRoot $File
+        if (Test-Path -LiteralPath $Prior -PathType Leaf) {
+            Remove-Item -LiteralPath $Prior -Force
+        }
+    }
+}
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 
 Push-Location $Root

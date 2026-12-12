@@ -1,4 +1,4 @@
-import { FileText, FolderOpen, Search, Volume2 } from "lucide-react";
+import { ChevronDown, FolderOpen, Play, Search } from "lucide-react";
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 
 import { accountHealthPresentation, safeStyleForVoice, styleOptionsForVoice, voiceCapabilities } from "../../jobForm";
@@ -9,8 +9,7 @@ import type {
   JobPreflightResult,
   TtsMode,
 } from "../../types";
-import { desktopFileDropHelpText } from "../../fileDrop";
-import { languageLabel, voiceModelGroup } from "../voices/voiceUtils";
+import { voiceModelGroup } from "../voices/voiceUtils";
 
 export const PREVIEW_TEXT_LIMIT = 200;
 
@@ -23,6 +22,7 @@ export const outputFormats = [
 type OutputFormatOption = (typeof outputFormats)[number];
 
 export interface WorkbenchFormState {
+  editorDraft?: { text: string; name: string };
   displayName: string;
   inputPath: string;
   inputText: string;
@@ -42,85 +42,35 @@ export interface WorkbenchFormState {
   cleanWhitespace: boolean;
 }
 
+export function preserveEditor(form: WorkbenchFormState) {
+  return form.inputPath ? form.editorDraft : { text: form.inputText, name: form.displayName };
+}
+
 export function JobForm({
   accounts,
   form,
   languageOptions,
-  selectedAccount: _selectedAccount,
   voices,
-  onChooseInput,
   onChooseOutput,
   onFormChange,
   onOpenVoices,
+  previewing,
   onPreviewVoice
 }: {
   accounts: AzureAccount[];
   form: WorkbenchFormState;
   languageOptions: { value: string; label: string }[];
-  selectedAccount?: AzureAccount;
   voices: AzureVoice[];
-  onChooseInput: () => Promise<void>;
   onChooseOutput: () => Promise<void>;
   onFormChange: Dispatch<SetStateAction<WorkbenchFormState>>;
   onOpenVoices: () => void;
+  previewing: boolean;
   onPreviewVoice: () => void;
 }) {
   const activeVoice = voices.find((voice) => voice.short_name === form.voice);
   const activeCapabilities = voiceCapabilities(form.voice);
   return (
-    <div className="form-grid">
-      <label className="field span-2 file-drop-zone" data-file-drop-slot="synthesis-manuscript">
-        <span>稿件文件</span>
-        <div className="input-row">
-          <FileText size={18} aria-hidden />
-          <input
-            value={form.inputPath}
-            onChange={(event) =>
-              onFormChange((current) => ({ ...current, inputPath: event.target.value }))
-            }
-            placeholder="选择 .txt / .docx / .ssml / .md"
-          />
-          <button onClick={() => void onChooseInput()} type="button">
-            浏览
-          </button>
-        </div>
-        <small className="file-drop-help">{desktopFileDropHelpText()}</small>
-      </label>
-
-      <details className="optional-field span-2" open={form.inputText.trim() ? true : undefined}>
-        <summary>
-          <span>直接粘贴文稿（可选）</span>
-          <small>
-            {form.inputText.length.toLocaleString()} 字
-            {form.inputText.trim() ? " · 将优先使用粘贴内容" : " · 文件用户可保持折叠"}
-          </small>
-        </summary>
-        <label className="field manuscript-text-field">
-          <textarea
-            maxLength={2_000_000}
-            value={form.inputText}
-            onChange={(event) =>
-              onFormChange((current) => ({
-                ...current,
-                inputText: event.target.value
-              }))
-            }
-            placeholder="可直接粘贴完整原文。这里有内容时优先使用粘贴文稿，不读取上方文件。"
-          />
-        </label>
-      </details>
-
-      <label className="field">
-        <span>任务名称</span>
-        <input
-          value={form.displayName}
-          onChange={(event) =>
-            onFormChange((current) => ({ ...current, displayName: event.target.value }))
-          }
-          placeholder="默认使用文件名"
-        />
-      </label>
-
+    <div className="studio-controls">
       <label className="field">
         <span>Azure 账号</span>
         <select
@@ -132,7 +82,7 @@ export function JobForm({
           {accounts.length === 0 && <option value="">请先添加账号</option>}
           {accounts.map((account) => (
             <option key={account.id} value={account.id}>
-              {account.display_name}
+              {account.display_name} · {account.region}
             </option>
           ))}
         </select>
@@ -161,10 +111,21 @@ export function JobForm({
         </select>
       </label>
 
-      <label className="field span-2">
-        <span>音色</span>
-        <select
-          value={form.voice}
+      <div className="studio-voice">
+        <div className="voice-caption">
+          <label htmlFor="studio-voice">音色</label>
+          <button onClick={onOpenVoices} type="button"><Search size={13}/> 音色中心</button>
+        </div>
+        <div className="voice-tile">
+          <span className="voice-initial" aria-hidden>{(activeVoice?.local_name || form.voice.split("-")[2] || "音").slice(0, 1)}</span>
+          <div className="voice-info">
+            <strong>{activeVoice?.local_name || form.voice || "未选择"}</strong>
+            <small>{activeVoice
+              ? [activeVoice.locale, voiceModelGroup(activeVoice)].join(" · ")
+              : "选择可用音色"}</small>
+          </div>
+          <ChevronDown size={16} aria-hidden />
+          <select id="studio-voice" value={form.voice} title={form.voice}
           onChange={(event) => {
             const nextVoice = voices.find((voice) => voice.short_name === event.target.value);
             onFormChange((current) => ({
@@ -181,39 +142,30 @@ export function JobForm({
               {voice.short_name}（{voice.local_name || voice.locale} / {voice.voice_type}）
             </option>
           ))}
-        </select>
-      </label>
-
-      <div className="voice-picker-summary span-2">
-        <div>
-          <strong>{activeVoice?.local_name || form.voice}</strong>
-          <span>
-            {activeVoice
-              ? `${languageLabel(activeVoice.locale)} · ${activeVoice.gender} · ${voiceModelGroup(activeVoice)}`
-              : "可在音色中心搜索、筛选和收藏常用音色"}
-          </span>
-        </div>
-        <div className="voice-summary-actions">
-          <button className="ghost-button" onClick={onPreviewVoice} type="button">
-            <Volume2 size={16} aria-hidden />
-            试听
-          </button>
-          <button className="ghost-button" onClick={onOpenVoices} type="button">
-            <Search size={16} aria-hidden />
-            音色中心
+          </select>
+          <button className="studio-play" disabled={previewing} aria-label="试听" title="试听会消耗 Azure 字符额度" onClick={onPreviewVoice} type="button">
+            <Play size={16} aria-hidden />
           </button>
         </div>
       </div>
-
+      <SliderField
+        label="语速"
+        min={0.5}
+        max={2}
+        step={0.01}
+        suffix="x"
+        value={form.rate}
+        onChange={(value) => onFormChange((current) => ({ ...current, rate: value }))}
+      />
       <div className="field">
-        <span>模式</span>
+        <span>合成模式</span>
         <div className="segmented">
           <button
             className={form.mode === "rest" ? "selected" : ""}
             onClick={() => onFormChange((current) => ({ ...current, mode: "rest" }))}
             type="button"
           >
-            REST
+            实时 REST
           </button>
           <button
             className={form.mode === "batch" ? "selected" : ""}
@@ -226,7 +178,7 @@ export function JobForm({
             }
             type="button"
           >
-            Batch
+            批量 Batch
           </button>
         </div>
         {!activeCapabilities.supportsBatch && (
@@ -241,11 +193,24 @@ export function JobForm({
         )}
       </div>
 
+      <label className="check-row">
+        <input
+          checked={form.subtitles}
+          onChange={(event) =>
+            onFormChange((current) => ({ ...current, subtitles: event.target.checked }))
+          }
+          type="checkbox"
+        />
+        同步生成字幕（SRT）
+      </label>
       <label className="field">
         <span>输出文件夹</span>
         <div className="input-row">
           <FolderOpen size={18} aria-hidden />
           <input
+            aria-label="输出文件夹"
+            placeholder="选择保存位置"
+            title={form.outputDir}
             value={form.outputDir}
             onChange={(event) =>
               onFormChange((current) => ({ ...current, outputDir: event.target.value }))
@@ -285,7 +250,7 @@ export function PreflightSummary({
         : "ok";
   const estimatedText = preflight
     ? `原始 ${preflight.raw_text_characters.toLocaleString()}；清理后 ${preflight.cleaned_text_characters.toLocaleString()}；Azure 估算 ${preflight.estimated_billable_characters.toLocaleString()}`
-    : form.inputPath
+    : form.inputPath || form.inputText.trim()
       ? "正在读取稿件并估算"
       : "未选择稿件";
   const modeRisk =
@@ -307,15 +272,14 @@ export function PreflightSummary({
   const transportCheck = preflight?.checks?.transport;
   const azureNetworkCheck = preflight?.checks?.azure_network;
   return (
-    <details className="preflight-summary" aria-label="任务预检">
-      <summary>
-        <strong>提交预检</strong>
+    <div className="preflight-summary">
+      <div className="check-overview">
         <span className={account ? accountHealth.tone : "danger"}>
           {account ? accountHealth.label : "未配置账号"}
         </span>
         <span>{preflight ? `预计 ${preflight.estimated_billable_characters.toLocaleString()} 字符` : "等待稿件"}</span>
         <span className={modeTone}>{form.mode.toUpperCase()}</span>
-      </summary>
+      </div>
       <div className="preflight-grid">
       <div className={`preflight-item ${accountCheck?.status ?? (account ? accountHealth.tone : "danger")}`}>
         <strong>账号</strong>
@@ -371,7 +335,7 @@ export function PreflightSummary({
         </div>
       ) : null}
       </div>
-    </details>
+    </div>
   );
 }
 
@@ -406,15 +370,6 @@ export function Inspector({
           ))}
         </select>
       </label>
-      <SliderField
-        label="语速"
-        min={0.5}
-        max={2}
-        step={0.01}
-        suffix="x"
-        value={form.rate}
-        onChange={(value) => onFormChange((current) => ({ ...current, rate: value }))}
-      />
       <SliderField
         label="音调"
         min={-50}
@@ -476,17 +431,6 @@ export function Inspector({
           />
         </label>
       </details>
-      <div className="divider" />
-      <label className="check-row">
-        <input
-          checked={form.subtitles}
-          onChange={(event) =>
-            onFormChange((current) => ({ ...current, subtitles: event.target.checked }))
-          }
-          type="checkbox"
-        />
-        生成字幕（.srt）
-      </label>
     </>
   );
 }
@@ -552,6 +496,7 @@ function SliderField({
           min={min}
           max={max}
           step={step}
+          aria-label={label}
           type="range"
           value={Number.isFinite(value) ? value : min}
           onChange={(event) => {
@@ -564,6 +509,7 @@ function SliderField({
             min={inputMin}
             max={inputMax}
             step={inputStep}
+            aria-label={label + "数值"}
             type="number"
             value={editing ? draft : formattedShown}
             onFocus={() => {

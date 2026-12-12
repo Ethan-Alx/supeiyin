@@ -40,9 +40,9 @@ export function clientRequestIdFor(
 
 export function resourceLoadStatusLabel(state: ResourceLoadState): string {
   if (state === "loading_local") return "正在读取本地账号和音色缓存";
-  if (state === "azure_validating") return "本地账号和缓存已加载 · Azure 正在验证";
-  if (state === "azure_ready") return "本地账号和缓存已加载 · Azure 已验证";
-  if (state === "azure_error") return "本地账号和缓存已加载 · Azure 验证失败";
+  if (state === "azure_validating") return "正在刷新音色目录";
+  if (state === "azure_ready") return "音色目录已刷新";
+  if (state === "azure_error") return "音色目录刷新失败，正在使用缓存";
   return "本地账号和缓存已加载";
 }
 

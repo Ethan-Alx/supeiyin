@@ -1,3 +1,5 @@
+import { initialFilter, type TaskFilter } from "../taskSearch";
+import type { JobPage } from "../types";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api";
@@ -81,7 +83,11 @@ export function useJobsState(params: {
 
   const [jobs, setJobs] = useState<TtsJob[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
-  const [jobsPage, setJobsPage] = useState(1);
+  const loadedPages = useRef(1);
+  const requestVersion = useRef(0);
+  const currentFilter = useRef(initialFilter);
+  const [filter, setFilter] = useState<TaskFilter | null>(null);
+  const [counts, setCounts] = useState<Pick<JobPage, "running_count" | "queued_count" | "all_count">>({});
   const [selectedJobId, setSelectedJobId] = useState("");
   const [selectedJobEvidence, setSelectedJobEvidence] = useState<{
     jobId: string;
@@ -112,7 +118,7 @@ export function useJobsState(params: {
   const selectedJobTimingCandidates = currentEvidence?.timingCandidates ?? [];
   const selectedJobStageEvents = currentEvidence?.stageEvents ?? [];
 
-  const runningCount = jobs.filter(
+  const runningCount = counts.running_count ?? jobs.filter(
     (job) =>
       [
         "running",
@@ -127,9 +133,10 @@ export function useJobsState(params: {
           job.subtitle_quality?.alignment_progress?.stage || "",
         )),
   ).length;
-  const queuedCount = jobs.filter(
+  const queuedCount = counts.queued_count ?? jobs.filter(
     (job) =>
       job.status === "queued" ||
+      (job.status === "completed" && job.subtitle_status === "pending") ||
       (["pending", "generating"].includes(job.subtitle_status || "") &&
         ["queued", "waiting_subtitle_slot"].includes(
           job.subtitle_quality?.alignment_progress?.stage || "",
@@ -253,14 +260,13 @@ export function useJobsState(params: {
   function applyJobs(
     nextJobs: TtsJob[],
     notify = false,
-    append = false,
   ): TtsJob[] {
     const sorted = sortJobs(nextJobs);
     const incomingIds = new Set(nextJobs.map((job) => job.id));
     setJobs((current) =>
       sortJobs(
         mergeJobs(current, nextJobs).filter(
-          (job) => append || incomingIds.has(job.id) || job.id === selectedJobId,
+          (job) => incomingIds.has(job.id),
         ),
       ),
     );
@@ -270,6 +276,7 @@ export function useJobsState(params: {
   }
 
   function upsertJob(nextJob: TtsJob, isCreated = false) {
+    invalidateList();
     const existed = jobs.some((job) => job.id === nextJob.id);
     setJobs((current) => {
       const merged = current.some((job) => job.id === nextJob.id)
@@ -280,94 +287,88 @@ export function useJobsState(params: {
       return sortJobs(merged);
     });
     knownJobStatusesRef.current.set(nextJob.id, nextJob.status);
+    setCounts({});
     if (isCreated && !existed) {
       setJobsTotal((total) => Math.max(total + 1, jobs.length + 1));
     }
   }
 
   function applyJobDetail(detail: TtsJob) {
-    upsertJob(detail, true);
+    setJobs(current => current.map(job => job.id === detail.id
+      ? mergeJobPreservingDetail(job, detail) : job));
   }
 
-  async function fetchJobsPage(
-    page = 1,
-    options: {
-      append?: boolean;
-      notify?: boolean;
-      preserveLoadedPages?: boolean;
-    } = {},
-  ) {
-    const basePageSize = activeNav === "tasks" ? 80 : 60;
-    const loadedPages = options.preserveLoadedPages ? Math.max(1, jobsPage) : 1;
-    const requestPageSize = options.preserveLoadedPages
-      ? Math.min(500, basePageSize * loadedPages)
-      : basePageSize;
-    const pageResult = await api.jobsPage({
-      page,
-      pageSize: requestPageSize,
-    });
-    setJobsTotal(pageResult.total);
-    if (!options.preserveLoadedPages) {
-      setJobsPage(pageResult.page);
-    }
-    return applyJobs(
-      pageResult.items,
-      Boolean(options.notify),
-      Boolean(options.append),
-    );
+  function invalidateList() {
+    ++requestVersion.current;
+    jobsRefreshInFlightRef.current = false;
   }
 
-  async function refreshJobs(showToast = true) {
-    if (jobsRefreshInFlightRef.current) {
-      return;
-    }
+  function changeFilter(next: TaskFilter) {
+    if (next.query === currentFilter.current.query && next.status === currentFilter.current.status) return;
+    invalidateList();
+    currentFilter.current = next;
+    loadedPages.current = 1;
+    setFilter(next);
+  }
+
+  useEffect(() => {
+    changeFilter(initialFilter);
+  }, [activeNav]);
+
+  useEffect(() => {
+    if (filter === null) return;
+    const timer = window.setTimeout(() => void refreshJobs(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [filter]);
+
+  async function refreshJobs(showToast = true, more = false, force = false) {
+    if (jobsRefreshInFlightRef.current && !force) return;
+    const version = ++requestVersion.current;
     jobsRefreshInFlightRef.current = true;
     try {
-      const sortedJobs = await fetchJobsPage(1, {
-        notify: true,
-        preserveLoadedPages: jobsPage > 1,
-      });
-      const detailJobId = selectedJobId || sortedJobs[0]?.id;
-      if (detailJobId) {
-        void api
-          .job(detailJobId)
-          .then(applyJobDetail)
-          .catch(() => undefined);
+      const target = loadedPages.current + (more ? 1 : 0);
+      const criteria = currentFilter.current;
+      // Always refresh a contiguous prefix. A single enlarged page is capped by SQLite.
+      const first = await api.jobsPage({ page: 1, pageSize: 80, ...criteria });
+      const pageSize = first.page_size || 80;
+      const pages = Math.min(target, Math.max(1, Math.ceil(first.total / pageSize)));
+      const rows = [...first.items];
+      for (let page = 2; page <= pages; ++page) {
+        if (version !== requestVersion.current) return;
+        const result = await api.jobsPage({ page, pageSize, ...criteria });
+        rows.push(...result.items);
+      }
+      if (version !== requestVersion.current) return;
+      loadedPages.current = pages;
+      setCounts({ running_count: first.running_count, queued_count: first.queued_count,
+        all_count: first.all_count });
+      setJobsTotal(first.total);
+      applyJobs(rows, true);
+      const ids = new Set(rows.map(job => job.id));
+      const fallback = rows[0]?.id ?? "";
+      setSelectedJobId(id => ids.has(id) ? id : fallback);
+      if (ids.has(selectedJobId)) {
+        void api.job(selectedJobId).then(applyJobDetail).catch(() => undefined);
       }
       const now = Date.now();
-      if (
-        selectedAccount &&
-        now - lastAccountUsageRefreshRef.current > 15_000
-      ) {
+      if (selectedAccount && now - lastAccountUsageRefreshRef.current > 15_000) {
         lastAccountUsageRefreshRef.current = now;
         void refreshAccountUsage(selectedAccount.id);
       }
       if (showToast) setToast("任务列表已刷新");
     } catch (error) {
-      if (showToast) {
-        setToast(
-          `任务刷新失败：${error instanceof Error ? error.message : String(error)}`,
-        );
+      if (force) throw error;
+      if (version === requestVersion.current && (showToast || more ||
+        currentFilter.current !== initialFilter)) {
+        setToast(`任务刷新失败：${error instanceof Error ? error.message : String(error)}`);
       }
     } finally {
-      jobsRefreshInFlightRef.current = false;
+      if (version === requestVersion.current) jobsRefreshInFlightRef.current = false;
     }
   }
 
   async function loadMoreJobs() {
-    if (jobsRefreshInFlightRef.current || jobs.length >= jobsTotal) {
-      return;
-    }
-    jobsRefreshInFlightRef.current = true;
-    try {
-      await fetchJobsPage(jobsPage + 1, { append: true, notify: false });
-    } catch (error) {
-      setToast(
-        `加载更多任务失败：${error instanceof Error ? error.message : String(error)}`,
-      );
-    } finally {
-      jobsRefreshInFlightRef.current = false;
-    }
+    if (jobs.length < jobsTotal) await refreshJobs(false, true);
   }
 
   async function submitJob() {
@@ -555,13 +556,19 @@ export function useJobsState(params: {
       if (action === "save-as") {
         const currentJob = jobs.find((job) => job.id === jobId);
         if (!currentJob) return;
+        const locked = currentJob.locked_artifact;
+        if (!locked?.path) {
+          setToast("未找到被占用的文件，请刷新任务后重试");
+          return;
+        }
         const destination = await pickArtifactSavePath(
-          currentJob.merged_path ?? currentJob.srt_path ?? currentJob.output_dir,
+          locked.path.replace(/(\.[^./\\]+)$/, " (副本)$1"),
         );
         if (!destination) return;
         const nextJob = await api.saveLockedArtifactAs(jobId, destination);
         upsertJob(nextJob);
-        setToast(`已另存为：${destination}`);
+        const saved = locked.kind === "subtitle" ? nextJob.srt_path : nextJob.merged_path;
+        setToast(`已另存为：${saved || destination}`);
         return;
       }
       if (action.startsWith("subtitles")) {
@@ -649,13 +656,12 @@ export function useJobsState(params: {
     }
     try {
       await api.deleteJob(jobId);
-      const remaining = sortJobs(jobs.filter((item) => item.id !== jobId));
-      setJobs(remaining);
-      rememberJobStatuses(remaining);
-      setJobsTotal((total) => Math.max(0, total - 1));
-      if (selectedJobId === jobId) {
-        setSelectedJobId(remaining[0]?.id ?? "");
-      }
+      invalidateList();
+      setJobs(current => current.filter(item => item.id !== jobId));
+      knownJobStatusesRef.current.delete(jobId);
+      setCounts({});
+      setJobsTotal(total => Math.max(0, total - 1));
+      setSelectedJobId(id => id === jobId ? jobs.find(item => item.id !== jobId)?.id ?? "" : id);
       setToast(`已删除任务记录：${job.display_name}`);
     } catch (error) {
       setToast(
@@ -680,9 +686,8 @@ export function useJobsState(params: {
   return {
     jobs,
     jobsTotal,
-    setJobsTotal,
-    jobsPage,
-    setJobsPage,
+    allCount: counts.all_count ?? jobsTotal,
+    changeFilter,
     selectedJobId,
     setSelectedJobId,
     selectedJob,
@@ -694,8 +699,6 @@ export function useJobsState(params: {
     failedCount,
     submittingJob,
     submittingSubtitleJob,
-    applyJobs,
-    applyJobDetail,
     refreshJobs,
     loadMoreJobs,
     submitJob,

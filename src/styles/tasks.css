@@ -21,9 +21,6 @@
   grid-template-columns: minmax(160px, 1fr) 138px auto;
 }
 
-.tasks-panel.compact table {
-  min-width: 690px;
-}
 
 .tasks-panel.compact .col-mode,
 .tasks-panel.compact .col-voice {
@@ -102,9 +99,6 @@ table {
   flex: 0 0 auto;
 }
 
-.tasks-panel.compact table {
-  min-width: 690px;
-}
 
 thead {
   background: #f5f8fb;
@@ -152,7 +146,7 @@ tbody tr:last-child td {
 
 .progress-cell {
   display: grid;
-  grid-template-columns: minmax(110px, 1fr) 42px;
+  grid-template-columns: minmax(0, 1fr) 37px;
   align-items: center;
   gap: 10px;
 }
@@ -178,7 +172,7 @@ tbody tr:last-child td {
 .progress-fill {
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, #14a085, #1184df);
+  background: var(--accent);
 }
 
 .status-badge {
@@ -302,43 +296,6 @@ tbody tr:last-child td {
   grid-column: span 2;
 }
 
-.voice-picker-summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-height: 48px;
-  padding: 8px 10px;
-  border: 1px solid #dbe5f0;
-  border-radius: 8px;
-  background: linear-gradient(180deg, #fbfdff, #f5f9fd);
-}
-
-.voice-picker-summary div {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.voice-picker-summary .voice-summary-actions {
-  display: flex;
-  flex: 0 0 auto;
-  gap: 8px;
-}
-
-.voice-picker-summary strong,
-.voice-picker-summary span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.voice-picker-summary span {
-  color: #617187;
-  font-size: 12px;
-  font-weight: 600;
-}
-
 .preview-text-field small {
   justify-self: end;
   color: #64748b;
@@ -427,4 +384,38 @@ tbody tr:last-child td {
 .preflight-item.danger {
   border-color: #fca5a5;
   background: #fff5f5;
+}
+
+.tasks-panel.compact { container: compact-list / inline-size; min-width: 0; }
+.tasks-panel.compact table { min-width: 0; }
+.tasks-panel.compact .col-progress { width: 19%; }
+.tasks-panel.compact .col-status { width: 25%; }
+.tasks-panel.compact .col-name { width: auto; }
+.tasks-panel.compact .col-actions { width: 170px; }
+.panel-title-row button { flex-shrink: 0; white-space: nowrap; }
+@container compact-list (max-width: 670px) {
+  .tasks-panel.compact .col-actions { width: 102px; }
+  .tasks-panel.compact .col-status { width: 30%; }
+  .tasks-panel.compact .row-actions > button {
+    width: 34px; min-width: 34px; padding: 0; gap: 0; font-size: 0;
+  }
+  .tasks-panel.compact .row-actions > button svg { flex: none; }
+  .tasks-panel.compact .task-list-controls { grid-template-columns: minmax(0, 1fr) 130px; }
+  .tasks-panel.compact .task-list-controls span { display: none; }
+  .tasks-panel.compact .status-badge { white-space: normal; padding: 4px 7px; }
+  .tasks-panel.compact .col-progress { width: 16%; }
+  .tasks-panel.compact :is(td, th) { padding-inline: 6px; }
+}
+@container compact-list (max-width: 430px) {
+  .tasks-panel.compact .col-progress { display: none; }
+}
+.tasks-panel.compact .progress-cell { min-width: 0; }
+.tasks-panel.compact .progress-track { min-width: 0; }
+
+.tasks-panel.compact .progress-cell { grid-template-columns: minmax(0, 1fr) 34px; gap: 5px; }
+.tasks-panel td.col-mode { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tasks-panel .status-badge { max-width: 100%; white-space: normal; }
+@container compact-list (max-width: 540px) {
+  .tasks-panel.compact .progress-cell { grid-template-columns: 1fr; }
+  .tasks-panel.compact .progress-track { display: none; }
 }

@@ -1,13 +1,15 @@
 {
   "name": "supeiyin-desktop",
-  "version": "3.1.6",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --config vite.config.ts --host 127.0.0.1",
     "build": "tsc && vite build --config vite.config.ts",
     "test:frontend": "node --experimental-strip-types --test tests/frontend/*.test.ts",
-    "test:e2e": "npm run build && playwright test",
+    "dev:demo": "vite --mode demo --host 127.0.0.1",
+    "build:demo": "tsc && vite build --mode demo --outDir dist-demo",
+    "test:e2e": "npm run build:demo && playwright test",
     "preview": "vite preview --config vite.config.ts --host 127.0.0.1",
     "release:check": "uv run --project sidecar python tools/check_release_consistency.py && npm run release:dependencies && npm run release:sbom && uv run --project sidecar python tools/verify_release_artifacts.py && npm run release:desktop-lifecycle",
     "release:check:signed": "uv run --project sidecar python tools/check_release_consistency.py --strict && npm run release:sbom && uv run --project sidecar python tools/verify_release_artifacts.py --require-signatures",

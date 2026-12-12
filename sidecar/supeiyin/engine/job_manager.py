@@ -362,7 +362,15 @@ class JobManager(ArtifactRecoveryMixin, SubtitleWorkflowMixin):
         self.submit(job_id)
         return job
 
+    async def delete_async(self, job_id: str) -> None:
+        self._delete_record(job_id)
+        await asyncio.to_thread(shutil.rmtree, self.jobs_root / job_id, ignore_errors=True)
+
     def delete(self, job_id: str) -> None:
+        self._delete_record(job_id)
+        shutil.rmtree(self.jobs_root / job_id, ignore_errors=True)
+
+    def _delete_record(self, job_id: str) -> None:
         job = self.repository.get_job(job_id)
         task = self._tasks.get(job_id)
         subtitle_task = self._subtitle_tasks.get(job_id)
@@ -383,7 +391,6 @@ class JobManager(ArtifactRecoveryMixin, SubtitleWorkflowMixin):
         self._subtitle_tasks.pop(job_id, None)
         self._controls.pop(job_id, None)
         self.repository.delete_job(job_id)
-        shutil.rmtree(self.jobs_root / job_id, ignore_errors=True)
 
     def begin_shutdown(self) -> dict[str, object]:
         self._accepting = False

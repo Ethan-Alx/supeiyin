@@ -11,7 +11,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from supeiyin import __version__
 from supeiyin.accounts.credentials import CredentialStore

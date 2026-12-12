@@ -121,6 +121,10 @@ function Get-AuthenticodeSignatureInfo {
 
 Push-Location $Root
 try {
+    npm.cmd run build
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $Root "dist\index.html"))) {
+        throw "Frontend production build failed."
+    }
     powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_sidecar.ps1
     if ($LASTEXITCODE -ne 0) {
         throw "sidecar build failed with exit code $LASTEXITCODE"

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "supeiyin-sidecar"
-version = "3.1.6"
+version = "3.2.0"
 description = "Local Azure Speech orchestration sidecar for SuPeiYin"
 requires-python = ">=3.11,<3.13"
 dependencies = [

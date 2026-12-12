@@ -2,6 +2,26 @@ import type { TtsJob } from "./types";
 
 export type TaskStatusFilter = "all" | "active" | "completed" | "failed" | "needs_repair";
 
+export const statusText: Record<TtsJob["status"], string> = {
+  queued: "排队中",
+  preparing: "准备中",
+  running: "合成中",
+  downloading: "下载中",
+  validating: "校验中",
+  merging: "合并中",
+  subtitling: "字幕中",
+  packaging: "打包中",
+  pausing: "暂停中",
+  paused: "已暂停",
+  cancelling: "取消中",
+  cancelled: "已取消",
+  retry_wait: "等待重试",
+  recoverable_failed: "缺失分段，可补跑",
+  failed: "失败",
+  interrupted: "已中断",
+  completed: "已完成"
+};
+
 const ACTIVE_STATUSES = new Set<TtsJob["status"]>([
   "queued",
   "preparing",
@@ -44,6 +64,11 @@ export function selectVisibleJobs(
         job.voice.short_name,
         job.mode,
         job.status,
+        statusText[job.status],
+        job.subtitle_status === "needs_repair" ? "字幕待修复" :
+          job.status === "completed" && job.subtitle_status === "pending" ? "字幕排队中 字幕等待匹配" :
+          job.subtitle_status === "generating" ? "字幕匹配中 字幕生成中" :
+          job.subtitle_status === "completed" ? "音频+字幕完成 字幕已完成" : "",
         job.subtitle_status ?? ""
       ]
         .map(normalizeSearch)
@@ -63,7 +88,7 @@ export function selectVisibleJobs(
 function matchesStatus(job: TtsJob, status: TaskStatusFilter): boolean {
   if (status === "all") return true;
   if (status === "active") return isActiveJob(job);
-  if (status === "completed") return job.status === "completed";
+  if (status === "completed") return job.status === "completed" && !isActiveJob(job);
   if (status === "failed") {
     return ["failed", "recoverable_failed", "interrupted"].includes(job.status);
   }

@@ -36,6 +36,7 @@ node_modules/
 test-results/
 playwright-report/
 dist/
+dist-demo/
 build/
 
 # Rust and Tauri outputs
